@@ -12,6 +12,7 @@ import unittest
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 _JS_WS = r" \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_HWS = r" \t\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff"
 
 FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("email_address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.ASCII)),
@@ -49,7 +50,8 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
                     "dis" + r"cord\.gg",
                     "dis" + r"cord\.com/invite",
                     "slack" + r"\.com/invite",
-                    rf"(?<![A-Za-z0-9_])(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|tg|ig)(?:[{_JS_WS}]+handle)?[{_JS_WS}]*:[{_JS_WS}]*[A-Za-z0-9_.-]{{2,32}}",
+                    rf"(?<![A-Za-z0-9_])(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|th{'reads'}|blue{'sky'}|bs{'ky'}|sig{'nal'}|whats{'app'}|we{'chat'}|snap{'chat'}|tg|ig|wa)(?:[{_JS_HWS}]+(?:handle|username|user|id))?[{_JS_HWS}]*:[{_JS_HWS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
+                    rf"(?<![A-Za-z0-9_-])(?:x|sl{'ack'})[{_JS_HWS}]+(?:handle|username|user|id)[{_JS_HWS}]*:[{_JS_HWS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
                 ]
             ),
             re.IGNORECASE | re.ASCII,
@@ -59,11 +61,8 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
         "social_handle",
         re.compile(
             r"(?<![A-Za-z0-9._/%+-])\x40"
-            r"(?!media(?![A-Za-z0-9_-])|keyframes(?![A-Za-z0-9_-])|import(?![A-Za-z0-9_-])"
-            r"|supports(?![A-Za-z0-9_-])|layer(?![A-Za-z0-9_-])|font-face(?![A-Za-z0-9_-])"
-            r"|charset(?![A-Za-z0-9_-])|page(?![A-Za-z0-9_-])|dataclass(?![A-Za-z0-9_-])"
-            r"|abstractmethod(?![A-Za-z0-9_-])|property(?![A-Za-z0-9_-])"
-            r"|staticmethod(?![A-Za-z0-9_-])|classmethod(?![A-Za-z0-9_-]))"
+            r"(?!(?:media|keyframes|import|supports|layer|font-face|charset|page"
+            r"|dataclass|abstractmethod|property|staticmethod|classmethod)(?![A-Za-z0-9_.-]))"
             r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,30}[A-Za-z0-9_])(?![A-Za-z0-9_])",
             re.IGNORECASE | re.ASCII,
         ),
@@ -119,6 +118,8 @@ class TestSanitizationHygiene(unittest.TestCase):
         at = chr(64)
         standalone_samples = [
             f"DM {at}demo_founder",
+            f"DM {at}media.team",
+            f"Reach {at}page.ops",
             f"Reach out ({at}ops.team-01).",
             f"\u212a{at}demo_user\u0130",
             f"X:{at}alpha_dev",
@@ -133,22 +134,34 @@ class TestSanitizationHygiene(unittest.TestCase):
             f"{'dis' + 'cord'}: ops_lead_01",
             f"{'tele' + 'gram'} handle: demo_ops",
             f"{'t' + 'g'}: demo_ops_01",
+            f"X {'handle'}: demo_ops",
+            f"X\u00a0{'handle'}:\u00a0demo_ops",
+            f"{'th' + 'reads'} {'handle'}: demo_ops",
+            f"{'sig' + 'nal'} {'handle'}: demo_ops.01",
+            f"{'blue' + 'sky'} {'handle'}: demo_ops.bsky.social",
+            f"{'sl' + 'ack'} {'handle'}: demo_ops",
         ]
         for sample in labeled_samples:
             self.assertTrue(
                 social_pattern.search(sample),
                 f"Sanitizer failed to catch labeled social handle: {sample!r}",
             )
-        # Legitimate CSS at-rules, Python decorators, and GitHub Actions version pins remain allowed
+        # Legitimate CSS at-rules, Python decorators, GitHub Actions pins, and Python/CSS syntax remain allowed
         for allowed in (
             f"{at}media (max-width: 640px) {{}}",
             f"{at}dataclass",
             f"{at}abstractmethod",
             f"uses: actions/checkout{at}v4",
+            "overflow-x: auto;",
+            "for t in threads:\n    t.start()",
         ):
             self.assertIsNone(
                 handle_pattern.search(allowed),
                 f"Sanitizer false-positived on allowed syntax: {allowed!r}",
+            )
+            self.assertIsNone(
+                social_pattern.search(allowed),
+                f"Social sanitizer false-positived on allowed syntax: {allowed!r}",
             )
 
 
