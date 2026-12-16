@@ -26,11 +26,11 @@ _PHONE_RE = re.compile(
 _API_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}(?![A-Za-z0-9_])")
 _BEARER_RE = re.compile(
     rf"(?<![A-Za-z0-9_])Bearer[{_JS_WS}]+[A-Za-z0-9._-]{{10,}}(?![A-Za-z0-9_])",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 _TAX_ID_RE = re.compile(
     rf"(?<![A-Za-z0-9_])(?:SSN|TAX)[-{_JS_WS}]?[0-9]{{3}}-[0-9]{{2}}-[0-9]{{4}}(?![A-Za-z0-9_])",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 _REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [

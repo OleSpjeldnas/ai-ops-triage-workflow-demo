@@ -614,11 +614,11 @@ class SandboxOrchestrator {
   async approve(approvalId, { simulateTamper = false } = {}) {
     const opEpoch = this._epoch;
     const rec = this.approvals.find((a) => a.approval_id === approvalId);
-    if (!rec || rec.status !== "pending_human_approval") return null;
+    if (!rec) return null;
     if (simulateTamper) {
       const tamperedPayload = { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" };
       const verifyHash = await computeDraftHash(tamperedPayload);
-      if (opEpoch !== this._epoch || rec.status !== "pending_human_approval") return null;
+      if (opEpoch !== this._epoch) return null;
       if (verifyHash !== rec.draft_hash) {
         this.metrics.tamper_blocked += 1;
         return {
@@ -630,6 +630,7 @@ class SandboxOrchestrator {
       }
       return null;
     }
+    if (rec.status !== "pending_human_approval") return null;
     if (rec._inFlight) return null;
     rec._inFlight = true;
     try {
@@ -708,6 +709,13 @@ class SandboxOrchestrator {
 }
 
 function getManualStep6Copy(approvalStatus, executionStatus) {
+  if (approvalStatus === "staging") {
+    return {
+      title: "HITL Approval Gate — Staging TKT-1002...",
+      narration:
+        "Waiting for Step 5 cryptographic SHA-256 staging and tamper verification on TKT-1002 to finish. TKT-1002 controls will appear in the HITL panel momentarily.",
+    };
+  }
   if (approvalStatus === "rejected") {
     return {
       title: "Manual Operator Decision Recorded: HITL Rejected (Halted)",
@@ -798,15 +806,21 @@ let activeStep5Promise = null;
 let walkthroughManualMode = false;
 
 function syncManualStep6Banner() {
-  if (walkthroughIdx !== 5 || !walkthroughManualMode) return;
+  if (walkthroughIdx !== 5) return;
   const panel = document.getElementById("walkthrough-panel");
   if (!panel || panel.hidden) return;
   const rec = wtHighValueApprovalId
     ? orch.approvals.find((a) => a.approval_id === wtHighValueApprovalId) || null
     : [...orch.approvals].reverse().find((a) => a.ticket_id === PRESETS[1].ticket_id) || null;
+  if (activeStep5Promise || !rec) {
+    const copy = getManualStep6Copy("staging", null);
+    document.getElementById("wt-title").textContent = copy.title;
+    document.getElementById("wt-narration").textContent = copy.narration;
+    return;
+  }
   const exec =
-    rec && rec.execution_id ? orch.executions.find((e) => e.execution_id === rec.execution_id) || null : null;
-  const copy = getManualStep6Copy(rec ? rec.status : "pending_human_approval", exec ? exec.status : null);
+    rec.execution_id ? orch.executions.find((e) => e.execution_id === rec.execution_id) || null : null;
+  const copy = getManualStep6Copy(rec.status, exec ? exec.status : null);
   document.getElementById("wt-title").textContent = copy.title;
   document.getElementById("wt-narration").textContent = copy.narration;
 }
@@ -1084,6 +1098,7 @@ const WALKTHROUGH_STEPS = [
     action: async () => {
       orch.reset();
       wtHighValueApprovalId = null;
+      activeStep5Promise = null;
       return orch.processTicket(PRESETS[0]);
     },
   },
@@ -1186,7 +1201,6 @@ const WALKTHROUGH_STEPS = [
 
 function stopWalkthrough() {
   walkthroughRunId += 1;
-  activeStep5Promise = null;
   walkthroughManualMode = false;
   if (walkthroughTimer) {
     clearTimeout(walkthroughTimer);
@@ -1227,13 +1241,13 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   if (runId !== walkthroughRunId || (res && res.aborted)) {
     return;
   }
-  if (index === 5 && !autoAdvance) {
-    syncManualStep6Banner();
-  }
   const latestRun = orch.runs[orch.runs.length - 1];
   if (latestRun) updateDag(latestRun.dag, `Walkthrough Step ${index + 1}: ${step.title}`);
   showTrace(`Walkthrough Step ${index + 1}: ${step.title}`, res);
   renderAll();
+  if (index === 5 && !autoAdvance) {
+    syncManualStep6Banner();
+  }
 
   if (autoAdvance && index + 1 < WALKTHROUGH_STEPS.length) {
     walkthroughTimer = setTimeout(() => {
@@ -1278,6 +1292,9 @@ document.getElementById("btn-stop-walkthrough").addEventListener("click", stopWa
 
 document.getElementById("btn-reset").addEventListener("click", () => {
   stopWalkthrough();
+  walkthroughIdx = -1;
+  wtHighValueApprovalId = null;
+  activeStep5Promise = null;
   orch.reset();
   document.getElementById("walkthrough-panel").hidden = true;
   document.getElementById("last-trace-box").hidden = true;

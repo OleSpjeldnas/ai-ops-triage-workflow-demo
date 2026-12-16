@@ -45,7 +45,7 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
                     "slack" + r"\.com/invite",
                 ]
             ),
-            re.IGNORECASE,
+            re.IGNORECASE | re.ASCII,
         ),
     ),
 ]
