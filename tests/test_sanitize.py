@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 _JS_WS = r" \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _JS_HWS = r" \t\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff"
+_HANDLE_PREFIX = r"(?:(?<=<!--)|(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?<!--))"
 
 FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("email_address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.ASCII)),
@@ -50,9 +51,9 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
                     "dis" + r"cord\.gg",
                     "dis" + r"cord\.com/invite",
                     "slack" + r"\.com/invite",
-                    rf"(?<![A-Za-z0-9_])(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|th{'reads'}|blue{'sky'}|bs{'ky'}|sig{'nal'}|whats{'app'}|we{'chat'}|snap{'chat'}|sl{'ack'}|x|tg|ig|wa)[{_JS_WS}]+(?:handle|username|user|id)[{_JS_WS}]*:[{_JS_WS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
-                    rf"(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|blue{'sky'}|bs{'ky'}|whats{'app'}|we{'chat'}|snap{'chat'}|tg|ig|wa)[{_JS_HWS}]*:[{_JS_HWS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
-                    rf"(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:on|via)[{_JS_HWS}]+(?:th{'reads'}|sig{'nal'}|sl{'ack'}|x)[{_JS_HWS}]*:[{_JS_HWS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
+                    rf"{_HANDLE_PREFIX}(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|th{'reads'}|blue{'sky'}|bs{'ky'}|sig{'nal'}|whats{'app'}|we{'chat'}|snap{'chat'}|sl{'ack'}|x|tg|ig|wa)[{_JS_WS}]+(?:handle|username|user|id)[{_JS_WS}]*:[{_JS_WS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
+                    rf"{_HANDLE_PREFIX}(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|blue{'sky'}|bs{'ky'}|whats{'app'}|we{'chat'}|snap{'chat'}|tg|ig|wa)[{_JS_HWS}]*:[{_JS_HWS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
+                    rf"{_HANDLE_PREFIX}(?:(?:dm|contact)(?:[{_JS_WS}]+(?:me|us))?|reach[{_JS_WS}]+(?:me|us|out)|(?:message|msg|ping|chat|find|add|follow|text)[{_JS_WS}]+(?:me|us))[{_JS_WS}]+(?:on|via|at)[{_JS_WS}]+(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|th{'reads'}|blue{'sky'}|bs{'ky'}|sig{'nal'}|whats{'app'}|we{'chat'}|snap{'chat'}|sl{'ack'}|x|tg|ig|wa)[{_JS_WS}]*:[{_JS_WS}]*\x40?[A-Za-z0-9_.-]{{2,32}}",
                 ]
             ),
             re.IGNORECASE | re.ASCII,
@@ -146,6 +147,9 @@ class TestSanitizationHygiene(unittest.TestCase):
             f"{'th' + 'reads'} {'handle'}:\n  demo_ops",
             f"DM me on {'th' + 'reads'}: demo_ops",
             f"Message me on {'sig' + 'nal'}: demo_ops.01",
+            f"DM me on {'dis' + 'cord'}:\ndemo_ops",
+            f"Message me on {'insta' + 'gram'}:\r\n  demo_ops",
+            f"Reach out via {'sig' + 'nal'}:\ndemo_ops.01",
             f"{'sig' + 'nal'} {'handle'}: demo_ops.01",
             f"{'blue' + 'sky'} {'handle'}: demo_ops.bsky.social",
             f"{'sl' + 'ack'} {'handle'}: demo_ops",
@@ -166,9 +170,15 @@ class TestSanitizationHygiene(unittest.TestCase):
             "for t in threads: t.start()",
             "threads: list[Thread] = []",
             ":root { --signal: red; }",
+            f":root {{ --{'dis' + 'cord'}: rgb(88 101 242); }}",
+            ":root { --tg: 12px; }",
             f"if {'dis' + 'cord'}:\n    print('ready')",
             "foo-wa: bar",
             "data-tg: ok",
+            "# Exit on signal: SIGTERM",
+            "Set limits on x: min=0, max=1",
+            "Average latency on threads: 10 ms",
+            "Error message on threads: timeout",
         ):
             self.assertIsNone(
                 handle_pattern.search(allowed),
