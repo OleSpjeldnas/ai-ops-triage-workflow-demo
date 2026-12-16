@@ -7,8 +7,10 @@ circuit breaker, and reversible ExecutionGateway with cryptographic HITL binding
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
+import threading
 from typing import Any
 
 from .guardrails import compute_draft_hash
@@ -96,7 +98,16 @@ class DeterministicMockAdapter(ModelAdapter):
                 "simulated_latency_ms": 340,
             }
 
-        if "[redacted_api_key]" in lower or "[redacted_bearer_token]" in lower or "[redacted_tax_id]" in lower:
+        if any(
+            token in lower
+            for token in (
+                "[redacted_api_key]",
+                "[redacted_bearer_token]",
+                "[redacted_tax_id]",
+                "[redacted_email]",
+                "[redacted_phone]",
+            )
+        ):
             payload = {
                 "category": "api_incident",
                 "priority": "P2",
@@ -177,85 +188,91 @@ class CircuitBreaker:
 
 @dataclass
 class ExecutionGateway:
-    """Executes only authoritatively registered, single-use, cryptographically approved HITL actions."""
+    """Executes only orchestrator-authorized, single-use, cryptographically approved HITL actions."""
 
     executions: list[dict[str, Any]] = field(default_factory=list)
     unauthorized_attempts: int = 0
-    _authorized_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
-    _consumed_approval_ids: set[str] = field(default_factory=set)
-
-    def register_approved_record(self, approval_record: dict[str, Any]) -> None:
-        approval_id = approval_record.get("approval_id")
-        if (
-            not isinstance(approval_id, str)
-            or not approval_id
-            or approval_record.get("status") != "approved"
-            or not isinstance(approval_record.get("draft_hash"), str)
-            or not isinstance(approval_record.get("reviewer_id"), str)
-        ):
-            self.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: invalid approval record cannot be registered")
-        if approval_id in self._authorized_approvals or approval_id in self._consumed_approval_ids:
-            self.unauthorized_attempts += 1
-            raise PermissionError(f"Fail-closed: approval_id {approval_id} already registered or consumed")
-        self._authorized_approvals[approval_id] = {
-            "approval_id": approval_id,
-            "draft_hash": approval_record["draft_hash"],
-            "reviewer_id": approval_record["reviewer_id"],
-            "status": "approved",
-        }
+    _authority_cap: object | None = field(default=None, repr=False)
+    _decision_verifier: Callable[[str, str], bool] | None = field(default=None, repr=False)
+    _consumed_approval_ids: set[str] = field(default_factory=set, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def execute_approved_action(
         self,
         *,
         action_payload: dict[str, Any],
         approval_record: dict[str, Any] | None,
+        authority_cap: object | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(approval_record, dict) or approval_record.get("status") != "approved":
-            self.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: consequential external action requires approved HITL record")
+        with self._lock:
+            if (
+                self._authority_cap is None
+                or authority_cap is not self._authority_cap
+                or self._decision_verifier is None
+            ):
+                self.unauthorized_attempts += 1
+                raise PermissionError(
+                    "Fail-closed: ExecutionGateway requires authoritative orchestrator capability"
+                )
 
-        approval_id = approval_record.get("approval_id")
-        if not isinstance(approval_id, str) or approval_id not in self._authorized_approvals:
-            self.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: approval_id is not authoritatively registered in ExecutionGateway")
+            if not isinstance(approval_record, dict) or approval_record.get("status") != "approved":
+                self.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: consequential external action requires approved HITL record")
 
-        if approval_id in self._consumed_approval_ids:
-            self.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: approval_id already consumed (single-use execution enforced)")
+            approval_id = approval_record.get("approval_id")
+            reviewer_id = approval_record.get("reviewer_id")
+            if not isinstance(approval_id, str) or not approval_id or not isinstance(reviewer_id, str) or not reviewer_id:
+                self.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: approval_record missing approval_id or reviewer_id")
 
-        auth = self._authorized_approvals[approval_id]
-        actual_hash = compute_draft_hash(action_payload)
-        if actual_hash != auth["draft_hash"] or actual_hash != approval_record.get("draft_hash"):
-            self.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
+            if approval_id in self._consumed_approval_ids:
+                self.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: approval_id already consumed (single-use execution enforced)")
 
-        self._consumed_approval_ids.add(approval_id)
-        exec_id = f"exec_{len(self.executions) + 1:04d}"
-        record = {
-            "execution_id": exec_id,
-            "approval_id": approval_id,
-            "ticket_id": action_payload["ticket_id"],
-            "account_id": action_payload["account_id"],
-            "action": action_payload["recommended_action"],
-            "draft_hash": actual_hash,
-            "reviewer_id": auth["reviewer_id"],
-            "status": "executed",
-            "rollback": None,
-        }
-        self.executions.append(record)
-        return record
+            actual_hash = compute_draft_hash(action_payload)
+            if actual_hash != approval_record.get("draft_hash"):
+                self.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
+
+            if not self._decision_verifier(approval_id, actual_hash):
+                self.unauthorized_attempts += 1
+                raise PermissionError(
+                    "Fail-closed: approval_id is not verified as an active orchestrator approval"
+                )
+
+            self._consumed_approval_ids.add(approval_id)
+            exec_id = f"exec_{len(self.executions) + 1:04d}"
+            record = {
+                "execution_id": exec_id,
+                "approval_id": approval_id,
+                "ticket_id": action_payload["ticket_id"],
+                "account_id": action_payload["account_id"],
+                "action": action_payload["recommended_action"],
+                "draft_hash": actual_hash,
+                "reviewer_id": reviewer_id,
+                "status": "executed",
+                "rollback": None,
+            }
+            self.executions.append(record)
+            return record
+
+    def _rollback_execution_with_status(
+        self, execution_id: str, operator_id: str, reason: str
+    ) -> tuple[dict[str, Any], bool]:
+        with self._lock:
+            for record in self.executions:
+                if record["execution_id"] == execution_id:
+                    if record["status"] == "rolled_back":
+                        return record, False
+                    record["status"] = "rolled_back"
+                    record["rollback"] = {
+                        "operator_id": operator_id,
+                        "reason": reason,
+                        "compensating_action": f"revert_{record['action']}",
+                    }
+                    return record, True
+            raise KeyError(f"Execution record not found: {execution_id}")
 
     def rollback_execution(self, execution_id: str, operator_id: str, reason: str) -> dict[str, Any]:
-        for record in self.executions:
-            if record["execution_id"] == execution_id:
-                if record["status"] == "rolled_back":
-                    return record
-                record["status"] = "rolled_back"
-                record["rollback"] = {
-                    "operator_id": operator_id,
-                    "reason": reason,
-                    "compensating_action": f"revert_{record['action']}",
-                }
-                return record
-        raise KeyError(f"Execution record not found: {execution_id}")
+        record, _ = self._rollback_execution_with_status(execution_id, operator_id, reason)
+        return record

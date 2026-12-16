@@ -15,7 +15,12 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("email_address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("mail_link", re.compile("mail" + "to:", re.IGNORECASE)),
     ("tel_link", re.compile(r"\btel" + ":", re.IGNORECASE)),
-    ("phone_number", re.compile(r"(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")),
+    (
+        "phone_number",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)"
+        ),
+    ),
     (
         "booking_or_social_contact",
         re.compile(

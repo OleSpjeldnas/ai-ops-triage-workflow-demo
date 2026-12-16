@@ -16,7 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run Python orchestrator, guardrail, and sanitization tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Python orchestrator, guardrail, parity, and sanitization tests
         run: python3 -m unittest discover -s tests -v
       - name: Run deterministic CLI workflow demo
         run: python3 -m src.cli --demo

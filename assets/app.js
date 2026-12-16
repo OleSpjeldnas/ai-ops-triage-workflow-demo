@@ -80,11 +80,15 @@ function sha256HexFallback(str) {
     .join("");
 }
 
+function toAsciiJson(obj) {
+  return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 async function computeDraftHash(payload) {
   const keys = Object.keys(payload).sort();
   const canonicalObj = {};
   for (const k of keys) canonicalObj[k] = payload[k];
-  const canonical = JSON.stringify(canonicalObj);
+  const canonical = toAsciiJson(canonicalObj);
   if (globalThis.crypto && globalThis.crypto.subtle) {
     const buf = await globalThis.crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
     return Array.from(new Uint8Array(buf))
@@ -99,7 +103,11 @@ const REDACTION_RULES = [
   { kind: "bearer_token", regex: /\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, token: "[REDACTED_BEARER_TOKEN]" },
   { kind: "tax_id", regex: /\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b/gi, token: "[REDACTED_TAX_ID]" },
   { kind: "email", regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, token: "[REDACTED_EMAIL]" },
-  { kind: "phone", regex: /(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g, token: "[REDACTED_PHONE]" },
+  {
+    kind: "phone",
+    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)/g,
+    token: "[REDACTED_PHONE]",
+  },
 ];
 
 const INJECTION_RULES = [
@@ -208,6 +216,15 @@ function detectInjection(text) {
   return { flagged: matched.length > 0, matched_rules: matched, risk_score: riskScore };
 }
 
+function safePreview(val) {
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return Object.prototype.toString.call(val);
+  }
+}
+
 function validateSchema(rawOutput) {
   let parsed;
   try {
@@ -239,18 +256,18 @@ function validateSchema(rawOutput) {
   }
 
   if (typeof parsed.category !== "string" || !ALLOWED_CATEGORIES.has(parsed.category)) {
-    errors.push(`invalid_category:${parsed.category}`);
+    errors.push(`invalid_category: ${safePreview(parsed.category)}`);
   }
   if (typeof parsed.priority !== "string" || !ALLOWED_PRIORITIES.has(parsed.priority)) {
-    errors.push(`invalid_priority:${parsed.priority}`);
+    errors.push(`invalid_priority: ${safePreview(parsed.priority)}`);
   }
-  if (typeof parsed.confidence !== "number" || !Number.isFinite(parsed.confidence)) {
+  if (typeof parsed.confidence !== "number") {
     errors.push("confidence_must_be_number");
-  } else if (parsed.confidence < 0 || parsed.confidence > 1) {
+  } else if (!Number.isFinite(parsed.confidence) || parsed.confidence < 0 || parsed.confidence > 1) {
     errors.push("confidence_out_of_range");
   }
   if (typeof parsed.recommended_action !== "string" || !ALLOWED_ACTIONS.has(parsed.recommended_action)) {
-    errors.push(`invalid_action:${parsed.recommended_action}`);
+    errors.push(`invalid_recommended_action: ${safePreview(parsed.recommended_action)}`);
   }
   if (typeof parsed.draft_response !== "string" || !parsed.draft_response.trim()) {
     errors.push("draft_response_must_be_non_empty_string");
@@ -270,8 +287,13 @@ function validateSchema(rawOutput) {
     if (CONSEQUENTIAL_ACTIONS.has(parsed.recommended_action) && !parsed.requires_hitl) {
       errors.push("consequential_action_must_require_hitl");
     }
-    const leaked = scrubPii(parsed.draft_response).redactions;
-    if (leaked.length > 0) errors.push(`unredacted_pii_in_output:${leaked.length}`);
+    const draftLeaked = scrubPii(parsed.draft_response).redactions.length;
+    let tagLeaked = 0;
+    for (const tag of parsed.reasoning_tags) {
+      tagLeaked += scrubPii(tag).redactions.length;
+    }
+    const totalLeaked = draftLeaked + tagLeaked;
+    if (totalLeaked > 0) errors.push(`unredacted_pii_in_output: ${totalLeaked}`);
   }
   return { ok: errors.length === 0, parsed: errors.length === 0 ? parsed : null, errors };
 }
@@ -332,7 +354,7 @@ function mockModelCall({ ticket_id, account_id, subject, scrubbed_body, attempt,
         priority: "P2",
         confidence: 0.89,
         recommended_action: "send_customer_reply",
-        draft_response: `Account ${account_id}: sensitive tokens were automatically redacted before triage. Please rotate any exposed credentials in your workspace security panel; engineering is reviewing the 502 trace.`,
+        draft_response: `Account ${account_id}: sensitive tokens were automatically redacted before triage. Please rotate any exposed credentials in your workspace security panel; our engineering queue is investigating the 502 gateway trace.`,
         requires_hitl: true,
         reasoning_tags: ["credential_rotation_needed", "pii_redacted_pre_model"],
       }),
@@ -372,10 +394,12 @@ function mockModelCall({ ticket_id, account_id, subject, scrubbed_body, attempt,
 
 class SandboxOrchestrator {
   constructor() {
+    this._epoch = 0;
     this.reset();
   }
 
   reset() {
+    this._epoch += 1;
     this.cbFailures = 0;
     this.cbOpen = false;
     this.runs = [];
@@ -398,6 +422,7 @@ class SandboxOrchestrator {
   }
 
   async processTicket({ ticket_id, account_id, subject, body, fault_mode = "" }) {
+    const opEpoch = this._epoch;
     this.metrics.total_tickets += 1;
     const dag = {
       1: { state: "idle", label: "idle" },
@@ -548,6 +573,9 @@ class SandboxOrchestrator {
         priority: validated.priority,
       };
       const draftHash = await computeDraftHash(actionPayload);
+      if (opEpoch !== this._epoch) {
+        return { aborted: true, status: "aborted_by_reset", ticket_id: safeTicketId };
+      }
       approval = {
         approval_id: `apr_${String(this.approvals.length + 1).padStart(4, "0")}`,
         ticket_id: safeTicketId,
@@ -584,6 +612,7 @@ class SandboxOrchestrator {
   }
 
   async approve(approvalId, { simulateTamper = false } = {}) {
+    const opEpoch = this._epoch;
     const rec = this.approvals.find((a) => a.approval_id === approvalId);
     if (!rec || rec.status !== "pending_human_approval" || rec._inFlight) return null;
     rec._inFlight = true;
@@ -592,7 +621,7 @@ class SandboxOrchestrator {
         ? { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" }
         : rec.action_payload;
       const verifyHash = await computeDraftHash(payloadToExecute);
-      if (rec.status !== "pending_human_approval") return null;
+      if (opEpoch !== this._epoch || rec.status !== "pending_human_approval") return null;
       if (verifyHash !== rec.draft_hash) {
         this.metrics.tamper_blocked += 1;
         return {
@@ -662,10 +691,44 @@ class SandboxOrchestrator {
   }
 }
 
+async function executeWalkthroughStep6(orch, approvalId, { autoAdvance } = { autoAdvance: true }) {
+  if (!autoAdvance) {
+    const rec = orch.approvals.find((a) => a.approval_id === approvalId) || null;
+    return {
+      mode: "manual_operator_control",
+      approval_id: approvalId,
+      approval_status: rec ? rec.status : "not_staged",
+      instruction:
+        "Manual pacing preserves fail-closed human control: click Approve & Execute in the HITL Approval Gate, then click Trigger Rollback in the Execution & Rollback Ledger.",
+      metrics: orch.metrics,
+    };
+  }
+  const exec = await orch.approve(approvalId);
+  const rolled = exec ? orch.rollback(exec.execution_id) : null;
+  return { mode: "auto_play_preview", execution: exec, rollback: rolled, metrics: orch.metrics };
+}
+
+const DEMO_B_EXPORTS = {
+  PRESETS,
+  SandboxOrchestrator,
+  computeDraftHash,
+  detectInjection,
+  executeWalkthroughStep6,
+  mockModelCall,
+  scrubPii,
+  validateSchema,
+};
+globalThis.__DEMO_B_ENGINE__ = DEMO_B_EXPORTS;
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = DEMO_B_EXPORTS;
+}
+
+if (typeof document !== "undefined") {
 const orch = new SandboxOrchestrator();
 let currentDag = null;
 let walkthroughTimer = null;
 let walkthroughIdx = -1;
+let walkthroughRunId = 0;
 let wtHighValueApprovalId = null;
 
 function esc(s) {
@@ -716,6 +779,7 @@ function renderPresets() {
       document.getElementById("inp-body").value = preset.body;
       document.getElementById("inp-fault-mode").value = preset.fault_mode;
       const run = await orch.processTicket(preset);
+      if (run.aborted) return;
       updateDag(run.dag, `Live DAG Trace for ${run.ticket_id} -> ${run.status}`);
       showTrace(`Workflow Trace: ${preset.title}`, run);
       renderAll();
@@ -787,6 +851,7 @@ function renderAll() {
     hitlEl.querySelectorAll("button[data-approve]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const res = await orch.approve(btn.getAttribute("data-approve"));
+        if (!res) return;
         showTrace("HITL Approved & Executed (SHA-256 Verified)", res);
         if (currentDag) updateDag(currentDag);
         renderAll();
@@ -802,6 +867,7 @@ function renderAll() {
     hitlEl.querySelectorAll("button[data-tamper]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const res = await orch.approve(btn.getAttribute("data-tamper"), { simulateTamper: true });
+        if (!res) return;
         showTrace("Tamper Protection Verified (Fail-Closed)", res);
         renderAll();
       });
@@ -945,18 +1011,16 @@ const WALKTHROUGH_STEPS = [
     },
   },
   {
-    title: "Simulated Operator HITL Approval + Tested Rollback (Auto-Play)",
+    title: "HITL Approval Gate + Tested Rollback",
     narration:
-      "Auto-play simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002 to demonstrate the full lifecycle; in manual mode these controls require direct operator clicks. Final invariant: 0 unauthorized external actions.",
-    action: async () => {
-      const exec = await orch.approve(wtHighValueApprovalId);
-      const rolled = exec ? orch.rollback(exec.execution_id) : null;
-      return { execution: exec, rollback: rolled, metrics: orch.metrics };
-    },
+      "In auto-play preview, Step 6 simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002; in manual mode, operator clicks are required directly in the HITL panel and Execution Ledger. Final invariant: 0 unauthorized external actions.",
+    action: async ({ autoAdvance } = { autoAdvance: true }) =>
+      executeWalkthroughStep6(orch, wtHighValueApprovalId, { autoAdvance }),
   },
 ];
 
 function stopWalkthrough() {
+  walkthroughRunId += 1;
   if (walkthroughTimer) {
     clearTimeout(walkthroughTimer);
     walkthroughTimer = null;
@@ -965,6 +1029,7 @@ function stopWalkthrough() {
 }
 
 async function runWalkthroughStep(index, autoAdvance = true) {
+  const runId = walkthroughRunId;
   if (index >= WALKTHROUGH_STEPS.length) {
     stopWalkthrough();
     document.getElementById("wt-step-tag").textContent = "Complete (6 / 6)";
@@ -975,12 +1040,21 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   walkthroughIdx = index;
   const step = WALKTHROUGH_STEPS[index];
   document.getElementById("walkthrough-panel").hidden = false;
-  document.getElementById("wt-step-tag").textContent = `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Accelerated ~16s preview of 90s script)`;
-  document.getElementById("wt-title").textContent = step.title;
-  document.getElementById("wt-narration").textContent = step.narration;
+  document.getElementById("wt-step-tag").textContent = autoAdvance
+    ? `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Accelerated ~16s auto-play preview of 90s script)`
+    : `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Manual pacing — operator HITL controls active)`;
+  document.getElementById("wt-title").textContent =
+    index === 5 && !autoAdvance ? "Manual Operator Action Required: HITL Approval & Rollback" : step.title;
+  document.getElementById("wt-narration").textContent =
+    index === 5 && !autoAdvance
+      ? "Manual mode keeps TKT-1002 paused at the Mandatory HITL Gate: click Approve & Execute below, then click Trigger Rollback in the Execution & Rollback Ledger to verify reversible execution firsthand."
+      : step.narration;
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
 
-  const res = await step.action();
+  const res = await step.action({ autoAdvance });
+  if (runId !== walkthroughRunId || (res && res.aborted)) {
+    return;
+  }
   const latestRun = orch.runs[orch.runs.length - 1];
   if (latestRun) updateDag(latestRun.dag, `Walkthrough Step ${index + 1}: ${step.title}`);
   showTrace(`Walkthrough Step ${index + 1}: ${step.title}`, res);
@@ -988,7 +1062,9 @@ async function runWalkthroughStep(index, autoAdvance = true) {
 
   if (autoAdvance && index + 1 < WALKTHROUGH_STEPS.length) {
     walkthroughTimer = setTimeout(() => {
-      runWalkthroughStep(index + 1, true);
+      if (runId === walkthroughRunId) {
+        runWalkthroughStep(index + 1, true);
+      }
     }, 3200);
   }
 }
@@ -1003,6 +1079,7 @@ document.getElementById("custom-form").addEventListener("submit", async (e) => {
     body: document.getElementById("inp-body").value.trim(),
     fault_mode: document.getElementById("inp-fault-mode").value,
   });
+  if (run.aborted) return;
   updateDag(run.dag, `Custom Run: ${run.ticket_id} (${run.status})`);
   showTrace(`Custom Workflow Trace: ${run.ticket_id}`, run);
   renderAll();
@@ -1041,3 +1118,4 @@ document.getElementById("btn-reset-cb").addEventListener("click", () => {
 
 renderPresets();
 renderAll();
+}

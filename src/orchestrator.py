@@ -11,6 +11,7 @@ Controlled-Environment Demonstration
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from .adapters import (
@@ -39,8 +40,14 @@ class TriageWorkflowOrchestrator:
         self.adapter = adapter or DeterministicMockAdapter()
         self.confidence_threshold = confidence_threshold
         self.max_schema_retries = max_schema_retries
+        self._lock = threading.RLock()
+        self._authority_cap = object()
+        self._authorized_approvals: dict[str, str] = {}
         self.circuit_breaker = CircuitBreaker(failure_threshold=2)
-        self.gateway = ExecutionGateway()
+        self.gateway = ExecutionGateway(
+            _authority_cap=self._authority_cap,
+            _decision_verifier=self._verify_authorized_approval,
+        )
 
         self.runs: list[dict[str, Any]] = []
         self.approvals: dict[str, dict[str, Any]] = {}
@@ -61,7 +68,30 @@ class TriageWorkflowOrchestrator:
             "latencies_ms": [],
         }
 
+    def _verify_authorized_approval(self, approval_id: str, draft_hash: str) -> bool:
+        with self._lock:
+            expected_hash = self._authorized_approvals.get(approval_id)
+            return expected_hash is not None and expected_hash == draft_hash
+
     def process_ticket(
+        self,
+        *,
+        ticket_id: str,
+        account_id: str,
+        subject: str,
+        body: str,
+        fault_mode: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self._process_ticket_locked(
+                ticket_id=ticket_id,
+                account_id=account_id,
+                subject=subject,
+                body=body,
+                fault_mode=fault_mode,
+            )
+
+    def _process_ticket_locked(
         self,
         *,
         ticket_id: str,
@@ -221,7 +251,7 @@ class TriageWorkflowOrchestrator:
             validated_triage["requires_hitl"]
             or validated_triage["recommended_action"] in CONSEQUENTIAL_ACTIONS
             or validated_triage["priority"] == "P1"
-            or float(validated_triage["confidence"]) < self.confidence_threshold
+            or validated_triage["confidence"] < self.confidence_threshold
         )
         route = "hitl_approval_required" if needs_hitl else "auto_draft_only"
         trace.append(
@@ -340,76 +370,84 @@ class TriageWorkflowOrchestrator:
         expected_draft_hash: str,
         override_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if approval_id not in self.approvals:
-            raise KeyError(f"Approval record not found: {approval_id}")
-        record = self.approvals[approval_id]
-        if record["status"] != "pending_human_approval":
-            raise ValueError(f"Approval {approval_id} already finalized ({record['status']})")
-        if expected_draft_hash != record["draft_hash"]:
-            self.gateway.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: expected_draft_hash does not match staged draft_hash")
+        with self._lock:
+            if approval_id not in self.approvals:
+                raise KeyError(f"Approval record not found: {approval_id}")
+            record = self.approvals[approval_id]
+            if record["status"] != "pending_human_approval":
+                raise ValueError(f"Approval {approval_id} already finalized ({record['status']})")
+            if expected_draft_hash != record["draft_hash"]:
+                self.gateway.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: expected_draft_hash does not match staged draft_hash")
 
-        payload_to_execute = override_payload if override_payload is not None else record["action_payload"]
-        if compute_draft_hash(payload_to_execute) != record["draft_hash"]:
-            self.gateway.unauthorized_attempts += 1
-            raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
+            payload_to_execute = override_payload if override_payload is not None else record["action_payload"]
+            if compute_draft_hash(payload_to_execute) != record["draft_hash"]:
+                self.gateway.unauthorized_attempts += 1
+                raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
 
-        approved_snapshot = {
-            **record,
-            "status": "approved",
-            "reviewer_id": reviewer_id,
-        }
-        self.gateway.register_approved_record(approved_snapshot)
-        execution = self.gateway.execute_approved_action(
-            action_payload=payload_to_execute,
-            approval_record=approved_snapshot,
-        )
-        record["status"] = "approved"
-        record["reviewer_id"] = reviewer_id
-        record["execution_id"] = execution["execution_id"]
-        self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
-        self.counters["hitl_approved"] += 1
-        return execution
+            approved_snapshot = {
+                **record,
+                "status": "approved",
+                "reviewer_id": reviewer_id,
+            }
+            self._authorized_approvals[approval_id] = record["draft_hash"]
+            try:
+                execution = self.gateway.execute_approved_action(
+                    action_payload=payload_to_execute,
+                    approval_record=approved_snapshot,
+                    authority_cap=self._authority_cap,
+                )
+            except Exception:
+                self._authorized_approvals.pop(approval_id, None)
+                raise
+
+            record["status"] = "approved"
+            record["reviewer_id"] = reviewer_id
+            record["execution_id"] = execution["execution_id"]
+            self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
+            self.counters["hitl_approved"] += 1
+            return execution
 
     def reject_action(self, *, approval_id: str, reviewer_id: str, reason: str) -> dict[str, Any]:
-        if approval_id not in self.approvals:
-            raise KeyError(f"Approval record not found: {approval_id}")
-        record = self.approvals[approval_id]
-        if record["status"] != "pending_human_approval":
-            raise ValueError(f"Approval {approval_id} already finalized ({record['status']})")
-        record["status"] = "rejected"
-        record["reviewer_id"] = reviewer_id
-        record["rejection_reason"] = reason
-        self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
-        self.counters["hitl_rejected"] += 1
-        return record
+        with self._lock:
+            if approval_id not in self.approvals:
+                raise KeyError(f"Approval record not found: {approval_id}")
+            record = self.approvals[approval_id]
+            if record["status"] != "pending_human_approval":
+                raise ValueError(f"Approval {approval_id} already finalized ({record['status']})")
+            record["status"] = "rejected"
+            record["reviewer_id"] = reviewer_id
+            record["rejection_reason"] = reason
+            self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
+            self.counters["hitl_rejected"] += 1
+            return record
 
     def rollback_execution(self, *, execution_id: str, operator_id: str, reason: str) -> dict[str, Any]:
-        already_rolled = any(
-            e["execution_id"] == execution_id and e["status"] == "rolled_back"
-            for e in self.gateway.executions
-        )
-        rolled = self.gateway.rollback_execution(execution_id, operator_id, reason)
-        if not already_rolled:
-            self.counters["rollbacks_executed"] += 1
-        return rolled
+        with self._lock:
+            rolled, transitioned = self.gateway._rollback_execution_with_status(
+                execution_id, operator_id, reason
+            )
+            if transitioned:
+                self.counters["rollbacks_executed"] += 1
+            return rolled
 
     def get_metrics(self) -> dict[str, Any]:
-        latencies = self.counters["latencies_ms"]
-        avg_latency = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
-        return {
-            "total_tickets": self.counters["total_tickets"],
-            "pii_redactions_total": self.counters["pii_redactions_total"],
-            "injections_quarantined": self.counters["injections_quarantined"],
-            "schema_failures_caught": self.counters["schema_failures_caught"],
-            "fallback_recoveries": self.counters["fallback_recoveries"],
-            "circuit_breaker_open": self.circuit_breaker.is_open,
-            "hitl_pending": self.counters["hitl_pending"],
-            "hitl_approved": self.counters["hitl_approved"],
-            "hitl_rejected": self.counters["hitl_rejected"],
-            "rollbacks_executed": self.counters["rollbacks_executed"],
-            "unauthorized_external_actions": self.counters["unauthorized_external_actions"],
-            "blocked_unauthorized_attempts": self.gateway.unauthorized_attempts,
-            "simulated_cost_usd": round(self.counters["simulated_cost_usd"], 5),
-            "avg_latency_ms": avg_latency,
-        }
+        with self._lock:
+            latencies = self.counters["latencies_ms"]
+            avg_latency = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
+            return {
+                "total_tickets": self.counters["total_tickets"],
+                "pii_redactions_total": self.counters["pii_redactions_total"],
+                "injections_quarantined": self.counters["injections_quarantined"],
+                "schema_failures_caught": self.counters["schema_failures_caught"],
+                "fallback_recoveries": self.counters["fallback_recoveries"],
+                "circuit_breaker_open": self.circuit_breaker.is_open,
+                "hitl_pending": self.counters["hitl_pending"],
+                "hitl_approved": self.counters["hitl_approved"],
+                "hitl_rejected": self.counters["hitl_rejected"],
+                "rollbacks_executed": self.counters["rollbacks_executed"],
+                "unauthorized_external_actions": self.counters["unauthorized_external_actions"],
+                "blocked_unauthorized_attempts": self.gateway.unauthorized_attempts,
+                "simulated_cost_usd": round(self.counters["simulated_cost_usd"], 5),
+                "avg_latency_ms": avg_latency,
+            }

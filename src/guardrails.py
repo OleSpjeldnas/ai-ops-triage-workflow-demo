@@ -14,7 +14,9 @@ from typing import Any
 
 # Regex rules compiled once for deterministic pre-model redaction.
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")
+_PHONE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)"
+)
 _API_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b", re.IGNORECASE)
 _TAX_ID_RE = re.compile(r"\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE)
@@ -133,9 +135,13 @@ def validate_triage_schema(raw_output: str) -> tuple[bool, dict[str, Any] | None
         errors.append(f"invalid_category: {parsed['category']}")
     if not isinstance(parsed["priority"], str) or parsed["priority"] not in ALLOWED_PRIORITIES:
         errors.append(f"invalid_priority: {parsed['priority']}")
-    if not isinstance(parsed["confidence"], (int, float)) or isinstance(parsed["confidence"], bool):
+    conf = parsed["confidence"]
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
         errors.append("confidence_must_be_number")
-    elif not math.isfinite(float(parsed["confidence"])) or not (0.0 <= float(parsed["confidence"]) <= 1.0):
+    elif isinstance(conf, int):
+        if not (0 <= conf <= 1):
+            errors.append("confidence_out_of_range")
+    elif not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
         errors.append("confidence_out_of_range")
 
     if not isinstance(parsed["recommended_action"], str) or parsed["recommended_action"] not in ALLOWED_ACTIONS:
@@ -156,10 +162,15 @@ def validate_triage_schema(raw_output: str) -> tuple[bool, dict[str, Any] | None
         if parsed["recommended_action"] in CONSEQUENTIAL_ACTIONS and not parsed["requires_hitl"]:
             errors.append("consequential_action_must_require_hitl")
 
-        # Ensure raw PII/secrets did not leak into model output.
-        _, leaked = scrub_pii(parsed["draft_response"])
-        if leaked:
-            errors.append(f"unredacted_pii_in_output: {len(leaked)}")
+        # Ensure raw PII/secrets did not leak into draft_response or reasoning_tags.
+        _, draft_leaked = scrub_pii(parsed["draft_response"])
+        tag_leaked: list[dict[str, str]] = []
+        for tag in parsed["reasoning_tags"]:
+            _, found = scrub_pii(tag)
+            tag_leaked.extend(found)
+        total_leaked = len(draft_leaked) + len(tag_leaked)
+        if total_leaked:
+            errors.append(f"unredacted_pii_in_output: {total_leaked}")
 
     if errors:
         return False, None, errors
