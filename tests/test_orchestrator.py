@@ -570,6 +570,9 @@ const compactIntl = process.argv[3];
             ("tax_unicode_ws_long_s", "Ref tax\u202f000-00-0000\u017f attached.", "[REDACTED_TAX_ID]", "tax_id"),
             ("bearer_kelvin_k", "\u212aBearer tok_demo_a7b8c9d0e1f2g3h4", "[REDACTED_BEARER_TOKEN]", "bearer_token"),
             ("bearer_ideographic_ws", "Auth bearer\u3000tok_demo_a7b8c9d0e1f2g3h4", "[REDACTED_BEARER_TOKEN]", "bearer_token"),
+            ("bearer_10char_hyphen_end", "\u212aBearer\tabcdefghi-\u0130", "[REDACTED_BEARER_TOKEN]", "bearer_token"),
+            ("bearer_10char_dot_end", "\u212aBearer\tabcdefghi.\u0130", "[REDACTED_BEARER_TOKEN]", "bearer_token"),
+            ("bearer_12char_dot_end", "\u212aBearer\u202fABCDEFGHIJK.\u0130", "[REDACTED_BEARER_TOKEN]", "bearer_token"),
         ]
         py_unicode_edge_checks = []
         for label, sample, expected_token, expected_kind in unicode_edge_samples:
@@ -577,6 +580,22 @@ const compactIntl = process.argv[3];
             self.assertIn(expected_token, scrubbed, f"Python missed {label}: {sample}")
             self.assertEqual([r["kind"] for r in redactions], [expected_kind], f"Unexpected redactions for {label}")
             py_unicode_edge_checks.append({"label": label, "scrubbed": scrubbed, "count": len(redactions)})
+            # Also verify output validator blocks unredacted bearer/tax tokens in draft_response
+            out_valid, _, out_errs = validate_triage_schema(
+                json.dumps(
+                    {
+                        "category": "general_ops",
+                        "priority": "P2",
+                        "confidence": 0.91,
+                        "recommended_action": "stage_internal_draft",
+                        "requires_hitl": False,
+                        "draft_response": f"Token echo: {sample}",
+                        "reasoning_tags": ["parity_check"],
+                    }
+                )
+            )
+            self.assertFalse(out_valid, f"Python output validator failed to block {label}")
+            self.assertTrue(any("unredacted_pii" in e for e in out_errs), f"Unexpected errors for {label}: {out_errs}")
 
         # Verify NBSP/narrow-NBSP/ideographic-space synthetic numbers never reach the Python model adapter
         seen_by_adapter: list[str] = []
@@ -801,6 +820,20 @@ const jsPhoneChecks = samples.map(([label, sample]) => {
 });
 const jsUnicodeEdgeChecks = unicodeEdgeSamples.map(([label, sample]) => {
   const res = exported.scrubPii(sample);
+  const outRes = exported.validateSchema(
+    JSON.stringify({
+      category: "general_ops",
+      priority: "P2",
+      confidence: 0.91,
+      recommended_action: "stage_internal_draft",
+      requires_hitl: false,
+      draft_response: `Token echo: ${sample}`,
+      reasoning_tags: ["parity_check"],
+    }),
+  );
+  if (outRes.ok || !outRes.errors.some((e) => e.includes("unredacted_pii_in_output"))) {
+    throw new Error(`JS validateSchema failed to reject ${label}: ${JSON.stringify(outRes)}`);
+  }
   return { label, scrubbed: res.scrubbed, count: res.redactions.length };
 });
 
@@ -1035,6 +1068,84 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     wtNarration: getOrCreate("wt-narration").textContent,
   };
 
+  // 9. Click Next Step during Step 5's FIRST digest, then click Stop Auto-Advance BEFORE releasing -> must flush renderAll & leave Staging
+  await getOrCreate("btn-reset").click();
+  await getOrCreate("btn-walkthrough").click();
+  await waitUntil(() => timers.size > 0, "run5 step 1 timer");
+  for (let s = 2; s <= 4; s += 1) {
+    const [tid, fn] = [...timers.entries()][0];
+    timers.delete(tid);
+    fn();
+    await waitUntil(() => timers.size > 0, `run5 step ${s} timer`);
+  }
+  holdDigestOnCall = digestCalls + 1;
+  const [s5Tid5, s5Fn5] = [...timers.entries()][0];
+  timers.delete(s5Tid5);
+  s5Fn5();
+  await waitUntil(() => typeof releaseDigest === "function", "run5 step 5 first digest pause");
+  await getOrCreate("btn-step-next").click();
+  await getOrCreate("btn-stop-walkthrough").click();
+  releaseDigest();
+  releaseDigest = null;
+  await waitUntil(
+    () => getOrCreate("m-tamper").textContent === "1 tamper attempts blocked",
+    "run5 tamper flush after stop during first digest",
+  );
+  const afterStopDuringDigest1 = {
+    tamperText: getOrCreate("m-tamper").textContent,
+    wtTitle: getOrCreate("wt-title").textContent,
+    wtNarration: getOrCreate("wt-narration").textContent,
+  };
+  // Now Approve then Rollback TKT-1002 and verify banner stays synchronized
+  const run5Approve = (getOrCreate("hitl-list")._buttons["data-approve"] || []).find(
+    (b) => b.getAttribute("data-approve") === "apr_0002",
+  );
+  await run5Approve.click();
+  await waitUntil(() => getOrCreate("last-trace-title").textContent.includes("HITL Approved"), "run5 approve");
+  const run5Rollback = (getOrCreate("exec-list")._buttons["data-rollback"] || [])[0];
+  await run5Rollback.click();
+  await waitUntil(() => getOrCreate("last-trace-title").textContent.includes("Rollback Executed"), "run5 rollback");
+  const afterStopDigest1Rollback = {
+    wtTitle: getOrCreate("wt-title").textContent,
+    wtNarration: getOrCreate("wt-narration").textContent,
+  };
+
+  // 10. Click Next Step during Step 5's SECOND digest, click Stop Auto-Advance, click Reset CB + Reject BEFORE releasing -> must flush tamper=1 & Rejected banner
+  await getOrCreate("btn-reset").click();
+  await getOrCreate("btn-walkthrough").click();
+  await waitUntil(() => timers.size > 0, "run6 step 1 timer");
+  for (let s = 2; s <= 4; s += 1) {
+    const [tid, fn] = [...timers.entries()][0];
+    timers.delete(tid);
+    fn();
+    await waitUntil(() => timers.size > 0, `run6 step ${s} timer`);
+  }
+  holdDigestOnCall = digestCalls + 2;
+  const [s5Tid6, s5Fn6] = [...timers.entries()][0];
+  timers.delete(s5Tid6);
+  s5Fn6();
+  await waitUntil(() => typeof releaseDigest === "function", "run6 step 5 second digest pause");
+  await getOrCreate("btn-step-next").click();
+  await getOrCreate("btn-stop-walkthrough").click();
+  await getOrCreate("btn-reset-cb").click();
+  const run6Reject = (getOrCreate("hitl-list")._buttons["data-reject"] || []).find(
+    (b) => b.getAttribute("data-reject") === "apr_0002",
+  );
+  await run6Reject.click();
+  await waitUntil(() => getOrCreate("m-hitl").textContent === "0 / 1", "run6 early reject");
+  releaseDigest();
+  releaseDigest = null;
+  await waitUntil(
+    () => getOrCreate("m-tamper").textContent === "1 tamper attempts blocked",
+    "run6 tamper flush after stop during second digest",
+  );
+  const afterStopDuringDigest2 = {
+    tamperText: getOrCreate("m-tamper").textContent,
+    hitlText: getOrCreate("m-hitl").textContent,
+    wtTitle: getOrCreate("wt-title").textContent,
+    wtNarration: getOrCreate("wt-narration").textContent,
+  };
+
   process.stdout.write(JSON.stringify({
     jsPhoneChecks,
     jsUnicodeEdgeChecks,
@@ -1048,6 +1159,9 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     afterSecondDigestReject,
     afterPreRejectedStep6,
     afterStopThenReject,
+    afterStopDuringDigest1,
+    afterStopDigest1Rollback,
+    afterStopDuringDigest2,
   }));
 })().catch((err) => {
   console.error(err);
@@ -1124,6 +1238,19 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
         self.assertIn("Rejected", out["afterStopThenReject"]["wtTitle"])
         self.assertIn("already rejected TKT-1002", out["afterStopThenReject"]["wtNarration"])
         self.assertNotIn("click Approve", out["afterStopThenReject"]["wtNarration"])
+
+        # Stopping auto-advance while Step 5's first or second digest is in flight never leaves Step 6 stuck on Staging or tamper=0
+        self.assertEqual(out["afterStopDuringDigest1"]["tamperText"], "1 tamper attempts blocked")
+        self.assertNotIn("Staging TKT-1002", out["afterStopDuringDigest1"]["wtTitle"])
+        self.assertIn("Manual Operator Action Required", out["afterStopDuringDigest1"]["wtTitle"])
+        self.assertIn("Rolled Back", out["afterStopDigest1Rollback"]["wtTitle"])
+        self.assertIn("cleanly compensated", out["afterStopDigest1Rollback"]["wtNarration"])
+
+        self.assertEqual(out["afterStopDuringDigest2"]["tamperText"], "1 tamper attempts blocked")
+        self.assertEqual(out["afterStopDuringDigest2"]["hitlText"], "0 / 1")
+        self.assertNotIn("Staging TKT-1002", out["afterStopDuringDigest2"]["wtTitle"])
+        self.assertIn("Rejected", out["afterStopDuringDigest2"]["wtTitle"])
+        self.assertIn("already rejected TKT-1002", out["afterStopDuringDigest2"]["wtNarration"])
 
 
 if __name__ == "__main__":

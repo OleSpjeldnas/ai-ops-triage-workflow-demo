@@ -99,10 +99,10 @@ async function computeDraftHash(payload) {
 }
 
 const REDACTION_RULES = [
-  { kind: "api_key", regex: /\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b/g, token: "[REDACTED_API_KEY]" },
-  { kind: "bearer_token", regex: /\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, token: "[REDACTED_BEARER_TOKEN]" },
-  { kind: "tax_id", regex: /\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b/gi, token: "[REDACTED_TAX_ID]" },
-  { kind: "email", regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, token: "[REDACTED_EMAIL]" },
+  { kind: "api_key", regex: /(?<![A-Za-z0-9_])(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}(?![A-Za-z0-9_])/g, token: "[REDACTED_API_KEY]" },
+  { kind: "bearer_token", regex: /(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._-]{10,}(?![A-Za-z0-9_])/gi, token: "[REDACTED_BEARER_TOKEN]" },
+  { kind: "tax_id", regex: /(?<![A-Za-z0-9_])(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}(?![A-Za-z0-9_])/gi, token: "[REDACTED_TAX_ID]" },
+  { kind: "email", regex: /(?<![A-Za-z0-9_])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_])/g, token: "[REDACTED_EMAIL]" },
   {
     kind: "phone",
     regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))/g,
@@ -1139,7 +1139,17 @@ const WALKTHROUGH_STEPS = [
       if (activeStep5Promise === step5Promise) {
         activeStep5Promise = null;
       }
-      if (outcome.aborted || (isStale && isStale())) return { aborted: true };
+      if (outcome.aborted || orch._epoch !== stepEpoch) return { aborted: true };
+      if (outcome.staged_run && outcome.staged_run.approval_id) {
+        wtHighValueApprovalId = outcome.staged_run.approval_id;
+      }
+      if (isStale && isStale()) {
+        // Step 5 completed on the active epoch even after Next Step / Stop Auto-Advance invalidated its runId:
+        // flush metrics, HITL cards, and any visible Step 6 banner so UI never remains stuck on "Staging TKT-1002".
+        renderAll();
+        syncManualStep6Banner();
+        return { aborted: true };
+      }
       return outcome;
     },
   },

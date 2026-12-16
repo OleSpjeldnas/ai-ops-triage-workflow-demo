@@ -36,15 +36,35 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
                     "linked" + r"in\.com",
                     "twit" + r"ter\.com",
                     r"https?://x" + r"\.com/",
+                    "insta" + r"gram\.com",
+                    "tik" + r"tok\.com",
+                    "threads" + r"\.net",
+                    "bsky" + r"\.app",
                     "whats" + "app",
                     "wa" + r"\.me/",
                     "t" + r"\.me/",
+                    "signal" + r"\.me/",
+                    "sk" + "ype:",
                     "tele" + "gram",
                     "dis" + r"cord\.gg",
                     "dis" + r"cord\.com/invite",
                     "slack" + r"\.com/invite",
+                    rf"(?<![A-Za-z0-9_])(?:dis{'cord'}|tele{'gram'}|twit{'ter'}|insta{'gram'}|tik{'tok'}|linked{'in'}|sk{'ype'}|tg|ig)(?:[{_JS_WS}]+handle)?[{_JS_WS}]*:[{_JS_WS}]*[A-Za-z0-9_.-]{{2,32}}",
                 ]
             ),
+            re.IGNORECASE | re.ASCII,
+        ),
+    ),
+    (
+        "social_handle",
+        re.compile(
+            r"(?<![A-Za-z0-9._/%+-])\x40"
+            r"(?!media(?![A-Za-z0-9_-])|keyframes(?![A-Za-z0-9_-])|import(?![A-Za-z0-9_-])"
+            r"|supports(?![A-Za-z0-9_-])|layer(?![A-Za-z0-9_-])|font-face(?![A-Za-z0-9_-])"
+            r"|charset(?![A-Za-z0-9_-])|page(?![A-Za-z0-9_-])|dataclass(?![A-Za-z0-9_-])"
+            r"|abstractmethod(?![A-Za-z0-9_-])|property(?![A-Za-z0-9_-])"
+            r"|staticmethod(?![A-Za-z0-9_-])|classmethod(?![A-Za-z0-9_-]))"
+            r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,30}[A-Za-z0-9_])(?![A-Za-z0-9_])",
             re.IGNORECASE | re.ASCII,
         ),
     ),
@@ -90,6 +110,45 @@ class TestSanitizationHygiene(unittest.TestCase):
             self.assertTrue(
                 phone_pattern.search(sample),
                 f"Sanitizer failed to catch synthetic phone pattern: {sample!r}",
+            )
+
+    def test_social_handle_scanner_catches_standalone_and_labeled_handles(self) -> None:
+        rules = dict(FORBIDDEN_RULES)
+        handle_pattern = rules["social_handle"]
+        social_pattern = rules["booking_or_social_contact"]
+        at = chr(64)
+        standalone_samples = [
+            f"DM {at}demo_founder",
+            f"Reach out ({at}ops.team-01).",
+            f"\u212a{at}demo_user\u0130",
+            f"X:{at}alpha_dev",
+            f"{at}media_ops",
+        ]
+        for sample in standalone_samples:
+            self.assertTrue(
+                handle_pattern.search(sample),
+                f"Sanitizer failed to catch standalone handle: {sample!r}",
+            )
+        labeled_samples = [
+            f"{'dis' + 'cord'}: ops_lead_01",
+            f"{'tele' + 'gram'} handle: demo_ops",
+            f"{'t' + 'g'}: demo_ops_01",
+        ]
+        for sample in labeled_samples:
+            self.assertTrue(
+                social_pattern.search(sample),
+                f"Sanitizer failed to catch labeled social handle: {sample!r}",
+            )
+        # Legitimate CSS at-rules, Python decorators, and GitHub Actions version pins remain allowed
+        for allowed in (
+            f"{at}media (max-width: 640px) {{}}",
+            f"{at}dataclass",
+            f"{at}abstractmethod",
+            f"uses: actions/checkout{at}v4",
+        ):
+            self.assertIsNone(
+                handle_pattern.search(allowed),
+                f"Sanitizer false-positived on allowed syntax: {allowed!r}",
             )
 
 
