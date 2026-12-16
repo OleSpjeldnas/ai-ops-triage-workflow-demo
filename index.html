@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Ops Triage &amp; HITL Workflow Automation — Controlled-Environment Demonstration</title>
+  <link rel="stylesheet" href="./assets/styles.css" />
+</head>
+<body>
+  <div class="env-banner" role="region" aria-label="Environment Notice">
+    <span class="env-pill">Controlled-Environment Demonstration</span>
+    <span>
+      Synthetic B2B AI workflow sandbox running deterministic pre-model PII scrubbing, fail-closed prompt-injection quarantine, strict JSON schema validation, SHA-256 bound HITL approval gating, and rollback verification. Zero paid API keys or production customer data.
+    </span>
+  </div>
+
+  <header class="hero">
+    <div class="hero-copy">
+      <div class="eyebrow">AI / LLM Agents &amp; Workflow Automation Showcase</div>
+      <h1>Fail-Closed AI Ops Triage &amp; HITL Workflow Orchestrator</h1>
+      <p class="subtitle">
+        Prevents PII leaks, prompt-injection hijacks, hallucinated JSON crashes, and unauthorized customer actions using deterministic guardrails, cryptographic draft-hash binding, and a tested rollback ledger.
+      </p>
+      <div class="hero-actions">
+        <button id="btn-walkthrough" class="btn btn-primary">Run 90s Guided Walkthrough</button>
+        <button id="btn-step-next" class="btn btn-secondary" hidden>Next Step</button>
+        <button id="btn-reset" class="btn btn-ghost">Reset Sandbox</button>
+        <a class="btn btn-ghost" href="https://github.com/OleSpjeldnas/ai-ops-triage-workflow-demo" target="_blank" rel="noopener noreferrer">View Python Source &amp; Architecture</a>
+      </div>
+    </div>
+    <div class="health-card">
+      <div class="health-label">LLM Provider Circuit Breaker</div>
+      <div id="cb-badge" class="status-badge status-ok">CLOSED (READY)</div>
+      <button id="btn-reset-cb" class="btn btn-small">Reset Circuit Breaker</button>
+      <div class="health-meta">
+        Active PII Rules: <strong>API Key, Bearer, Tax ID, Email, Phone</strong><br />
+        External Side-Effects: <strong>HITL SHA-256 Mandatory</strong>
+      </div>
+    </div>
+  </header>
+
+  <section id="walkthrough-panel" class="walkthrough-panel" hidden>
+    <div class="walkthrough-header">
+      <div>
+        <span class="wt-step-tag" id="wt-step-tag">Step 1 / 6</span>
+        <strong id="wt-title">Guided Walkthrough</strong>
+      </div>
+      <button id="btn-stop-walkthrough" class="btn btn-small btn-ghost">Stop Auto-Advance</button>
+    </div>
+    <p id="wt-narration" class="wt-narration"></p>
+    <div class="progress-track">
+      <div id="wt-progress" class="progress-fill" style="width: 0%"></div>
+    </div>
+  </section>
+
+  <section class="metrics-grid" aria-label="Live Workflow Metrics">
+    <div class="metric-card">
+      <div class="metric-label">Tickets Processed</div>
+      <div class="metric-value" id="m-tickets">0</div>
+      <div class="metric-sub" id="m-pii">0 PII / secret items redacted</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Guardrails Caught</div>
+      <div class="metric-value accent-warn" id="m-caught">0</div>
+      <div class="metric-sub" id="m-caught-sub">0 injections / 0 schema fails</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Unauthorized Actions</div>
+      <div class="metric-value accent-ok" id="m-unauth">0</div>
+      <div class="metric-sub" id="m-tamper">0 tamper attempts blocked</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">HITL &amp; Rollbacks</div>
+      <div class="metric-value" id="m-hitl">0 / 0</div>
+      <div class="metric-sub" id="m-hitl-sub">0 pending &middot; 0 rollbacks</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Simulated Cost / Latency</div>
+      <div class="metric-value" id="m-cost">$0.0000</div>
+      <div class="metric-sub" id="m-latency">0 ms avg model latency</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="panel">
+      <div class="panel-header">
+        <h2>6-Stage Workflow DAG Execution Trace</h2>
+        <span class="panel-hint" id="dag-caption">Select a preset ticket or submit a custom payload to inspect live DAG execution</span>
+      </div>
+      <div id="dag-strip" class="dag-strip">
+        <div class="dag-node" data-node="1"><strong>1. PII Scrubber</strong><span class="node-state">idle</span></div>
+        <div class="dag-arrow">&rarr;</div>
+        <div class="dag-node" data-node="2"><strong>2. Injection Gate</strong><span class="node-state">idle</span></div>
+        <div class="dag-arrow">&rarr;</div>
+        <div class="dag-node" data-node="3"><strong>3. Schema Validator</strong><span class="node-state">idle</span></div>
+        <div class="dag-arrow">&rarr;</div>
+        <div class="dag-node" data-node="4"><strong>4. Confidence Router</strong><span class="node-state">idle</span></div>
+        <div class="dag-arrow">&rarr;</div>
+        <div class="dag-node" data-node="5"><strong>5. HITL SHA-256 Gate</strong><span class="node-state">idle</span></div>
+        <div class="dag-arrow">&rarr;</div>
+        <div class="dag-node" data-node="6"><strong>6. Execute / Rollback</strong><span class="node-state">idle</span></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Interactive B2B Triage Scenarios</h2>
+        <span class="panel-hint">Preset fixtures are zero-contact sanitized; edit the custom box below to test live PII or prompt-injection detection</span>
+      </div>
+      <div id="preset-grid" class="scenario-grid"></div>
+
+      <form id="custom-form" class="custom-form">
+        <div class="form-row">
+          <label>
+            Ticket ID
+            <input id="inp-ticket-id" type="text" value="TKT-CUSTOM-01" required />
+          </label>
+          <label>
+            Account ID
+            <input id="inp-account-id" type="text" value="acct_sandbox_01" required />
+          </label>
+          <label>
+            Simulated Fault Mode
+            <select id="inp-fault-mode">
+              <option value="">None (Healthy Deterministic Model)</option>
+              <option value="malformed_json">Malformed LLM JSON + Hallucination</option>
+              <option value="provider_timeout">Provider Timeout (Trips Circuit Breaker)</option>
+            </select>
+          </label>
+        </div>
+        <label>
+          Subject
+          <input id="inp-subject" type="text" value="SAML 2.0 SSO setup check for staging tenant" required />
+        </label>
+        <label>
+          Ticket Body (test any API key, Bearer token, tax ID, email, phone, or prompt injection live)
+          <textarea id="inp-body" rows="3" required>Our security team is configuring SAML 2.0 SSO for acct_sandbox_01 and needs the ACS verification steps.</textarea>
+        </label>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Run Workflow on Ticket</button>
+        </div>
+      </form>
+
+      <div id="last-trace-box" class="last-run-box" hidden>
+        <div class="last-run-title" id="last-trace-title"></div>
+        <pre id="last-trace-output" class="code-box"></pre>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Mandatory HITL Approval Gate (<span id="hitl-count">0</span>)</h2>
+          <span class="panel-hint">Bound by canonical SHA-256 <code>draft_hash</code></span>
+        </div>
+        <div id="hitl-list" class="stack-list empty-note">No consequential actions staged yet. Run Scenario 2 or 5.</div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Execution &amp; Rollback Ledger (<span id="exec-count">0</span>)</h2>
+          <span class="panel-hint">Only approved matching hashes execute; every action is reversible</span>
+        </div>
+        <div id="exec-list" class="stack-list empty-note">No external actions executed yet.</div>
+
+        <h3 class="sub-heading">Fallback / Dead-Letter Queue (<span id="dlq-count">0</span>)</h3>
+        <div id="dlq-list" class="stack-list empty-note">No tickets routed to fallback DLQ.</div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Processed Workflow Runs (<span id="runs-count">0</span>)</h2>
+        <span class="panel-hint">Newest first &middot; Click any row to inspect its full scrubbed payload and DAG trace</span>
+      </div>
+      <div id="runs-list" class="audit-list"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <strong>Controlled-Environment Demonstration</strong> &middot; Python 3 stdlib orchestrator (<code>src/orchestrator.py</code>), <code>ARCHITECTURE.md</code>, and CI tests included in repository &middot; Zero paid API keys or off-platform contact details.
+  </footer>
+
+  <script type="module" src="./assets/app.js"></script>
+</body>
+</html>
