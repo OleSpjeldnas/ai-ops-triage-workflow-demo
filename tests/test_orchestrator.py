@@ -738,8 +738,12 @@ const jsPhoneChecks = samples.map(([label, sample]) => {
   return { label, scrubbed: res.scrubbed, count: res.redactions.length };
 });
 
-async function flushAsync() {
-  for (let i = 0; i < 6; i += 1) {
+async function waitUntil(pred, label, timeoutMs = 3000) {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`Timed out waiting for: ${label}`);
+    }
     await new Promise((resolve) => setImmediate(resolve));
   }
 }
@@ -747,38 +751,45 @@ async function flushAsync() {
 (async () => {
   // 1. Start autoplay walkthrough -> step 1 runs and schedules timer for step 2
   await getOrCreate("btn-walkthrough").click();
-  await flushAsync();
+  await waitUntil(() => timers.size > 0, "step 1 timer");
 
   // Fire timers to reach step 2, 3, 4, then hold crypto.subtle.digest during step 5
   for (let s = 2; s <= 4; s += 1) {
     const [tid, fn] = [...timers.entries()][0];
     timers.delete(tid);
     fn();
-    await flushAsync();
+    await waitUntil(() => timers.size > 0, `step ${s} timer`);
   }
 
-  // Trigger autoplay step 5 with digest held so step 5 is in-flight
+  // Trigger autoplay step 5 with digest held so step 5 is deterministically in-flight
   holdNextDigest = true;
   const [step5Tid, step5Fn] = [...timers.entries()][0];
   timers.delete(step5Tid);
   step5Fn();
-  await flushAsync();
+  await waitUntil(() => typeof releaseDigest === "function", "step 5 digest pause");
 
   // Click Next Step WHILE step 5 is still in-flight!
-  const nextClickPromise = getOrCreate("btn-step-next").click();
-  await flushAsync();
+  await getOrCreate("btn-step-next").click();
+  await new Promise((resolve) => setImmediate(resolve));
 
-  // Now release the held digest so both step 5 and manual step 6 settle
-  if (releaseDigest) releaseDigest();
-  await nextClickPromise;
-  await flushAsync();
+  // Now release the held digest so both step 5 (invalidated) and manual step 6 settle
+  releaseDigest();
+  releaseDigest = null;
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("Walkthrough Step 6:"),
+    "manual step 6 trace",
+  );
+  // Give any hypothetical stale step-5 continuation ticks to attempt scheduling a stray timer
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 
   // Drain any stray timers (there must be NONE from invalidated step 5!)
   const strayTimersCount = timers.size;
   for (const [tid, fn] of [...timers.entries()]) {
     timers.delete(tid);
     fn();
-    await flushAsync();
+    await new Promise((resolve) => setImmediate(resolve));
   }
 
   const afterManualStep6 = {
@@ -795,7 +806,10 @@ async function flushAsync() {
     (b) => b.getAttribute("data-approve") === "apr_0002",
   ) || (getOrCreate("hitl-list")._buttons["data-approve"] || [])[0];
   await tkt1002ApproveBtn.click();
-  await flushAsync();
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("HITL Approved"),
+    "approve trace",
+  );
 
   const afterApprove = {
     dag5: dagNodes[4].querySelector(".node-state").textContent,
@@ -807,7 +821,10 @@ async function flushAsync() {
   // 3. Click Trigger Rollback -> verify DAG node 6 + audit row + ledger ALL show rolled back
   const rollbackBtn = (getOrCreate("exec-list")._buttons["data-rollback"] || [])[0];
   await rollbackBtn.click();
-  await flushAsync();
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("Rollback Executed"),
+    "rollback trace",
+  );
 
   const afterRollback = {
     dag6: dagNodes[5].querySelector(".node-state").textContent,
@@ -819,7 +836,10 @@ async function flushAsync() {
   // 4. Reject the remaining pending approval (TKT-1005) -> verify DAG + audit row show rejected
   const rejectBtn = (getOrCreate("hitl-list")._buttons["data-reject"] || [])[0];
   await rejectBtn.click();
-  await flushAsync();
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("HITL Rejected"),
+    "reject trace",
+  );
 
   const afterReject = {
     dag5: dagNodes[4].querySelector(".node-state").textContent,
