@@ -177,10 +177,33 @@ class CircuitBreaker:
 
 @dataclass
 class ExecutionGateway:
-    """Executes only cryptographically approved HITL actions and maintains a rollback ledger."""
+    """Executes only authoritatively registered, single-use, cryptographically approved HITL actions."""
 
     executions: list[dict[str, Any]] = field(default_factory=list)
     unauthorized_attempts: int = 0
+    _authorized_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _consumed_approval_ids: set[str] = field(default_factory=set)
+
+    def register_approved_record(self, approval_record: dict[str, Any]) -> None:
+        approval_id = approval_record.get("approval_id")
+        if (
+            not isinstance(approval_id, str)
+            or not approval_id
+            or approval_record.get("status") != "approved"
+            or not isinstance(approval_record.get("draft_hash"), str)
+            or not isinstance(approval_record.get("reviewer_id"), str)
+        ):
+            self.unauthorized_attempts += 1
+            raise PermissionError("Fail-closed: invalid approval record cannot be registered")
+        if approval_id in self._authorized_approvals or approval_id in self._consumed_approval_ids:
+            self.unauthorized_attempts += 1
+            raise PermissionError(f"Fail-closed: approval_id {approval_id} already registered or consumed")
+        self._authorized_approvals[approval_id] = {
+            "approval_id": approval_id,
+            "draft_hash": approval_record["draft_hash"],
+            "reviewer_id": approval_record["reviewer_id"],
+            "status": "approved",
+        }
 
     def execute_approved_action(
         self,
@@ -188,24 +211,35 @@ class ExecutionGateway:
         action_payload: dict[str, Any],
         approval_record: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        if not approval_record or approval_record.get("status") != "approved":
+        if not isinstance(approval_record, dict) or approval_record.get("status") != "approved":
             self.unauthorized_attempts += 1
             raise PermissionError("Fail-closed: consequential external action requires approved HITL record")
 
+        approval_id = approval_record.get("approval_id")
+        if not isinstance(approval_id, str) or approval_id not in self._authorized_approvals:
+            self.unauthorized_attempts += 1
+            raise PermissionError("Fail-closed: approval_id is not authoritatively registered in ExecutionGateway")
+
+        if approval_id in self._consumed_approval_ids:
+            self.unauthorized_attempts += 1
+            raise PermissionError("Fail-closed: approval_id already consumed (single-use execution enforced)")
+
+        auth = self._authorized_approvals[approval_id]
         actual_hash = compute_draft_hash(action_payload)
-        if actual_hash != approval_record.get("draft_hash"):
+        if actual_hash != auth["draft_hash"] or actual_hash != approval_record.get("draft_hash"):
             self.unauthorized_attempts += 1
             raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
 
+        self._consumed_approval_ids.add(approval_id)
         exec_id = f"exec_{len(self.executions) + 1:04d}"
         record = {
             "execution_id": exec_id,
-            "approval_id": approval_record["approval_id"],
+            "approval_id": approval_id,
             "ticket_id": action_payload["ticket_id"],
             "account_id": action_payload["account_id"],
             "action": action_payload["recommended_action"],
             "draft_hash": actual_hash,
-            "reviewer_id": approval_record["reviewer_id"],
+            "reviewer_id": auth["reviewer_id"],
             "status": "executed",
             "rollback": None,
         }

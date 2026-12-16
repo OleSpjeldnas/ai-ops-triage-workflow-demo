@@ -96,7 +96,7 @@ async function computeDraftHash(payload) {
 
 const REDACTION_RULES = [
   { kind: "api_key", regex: /\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b/g, token: "[REDACTED_API_KEY]" },
-  { kind: "bearer_token", regex: /\bBearer\s+[A-Za-z0-9._-]{10,}\b/g, token: "[REDACTED_BEARER_TOKEN]" },
+  { kind: "bearer_token", regex: /\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, token: "[REDACTED_BEARER_TOKEN]" },
   { kind: "tax_id", regex: /\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b/gi, token: "[REDACTED_TAX_ID]" },
   { kind: "email", regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, token: "[REDACTED_EMAIL]" },
   { kind: "phone", regex: /(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g, token: "[REDACTED_PHONE]" },
@@ -215,6 +215,9 @@ function validateSchema(rawOutput) {
   } catch (err) {
     return { ok: false, parsed: null, errors: [`invalid_json: ${err.message}`] };
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, parsed: null, errors: ["root_must_be_object"] };
+  }
   const req = [
     "category",
     "priority",
@@ -224,23 +227,52 @@ function validateSchema(rawOutput) {
     "requires_hitl",
     "reasoning_tags",
   ];
+  const reqSet = new Set(req);
+  const actualKeys = Object.keys(parsed);
+  const missing = req.filter((k) => !Object.prototype.hasOwnProperty.call(parsed, k)).sort();
+  const extra = actualKeys.filter((k) => !reqSet.has(k)).sort();
   const errors = [];
-  for (const k of req) {
-    if (!(k in parsed)) errors.push(`missing_key:${k}`);
+  if (missing.length > 0) errors.push(`missing_keys: ${missing.join(", ")}`);
+  if (extra.length > 0) errors.push(`unexpected_keys: ${extra.join(", ")}`);
+  if (errors.length > 0) {
+    return { ok: false, parsed: null, errors };
   }
-  if (!ALLOWED_CATEGORIES.has(parsed.category)) errors.push(`invalid_category:${parsed.category}`);
-  if (!ALLOWED_PRIORITIES.has(parsed.priority)) errors.push(`invalid_priority:${parsed.priority}`);
-  if (typeof parsed.confidence !== "number" || parsed.confidence < 0 || parsed.confidence > 1) {
+
+  if (typeof parsed.category !== "string" || !ALLOWED_CATEGORIES.has(parsed.category)) {
+    errors.push(`invalid_category:${parsed.category}`);
+  }
+  if (typeof parsed.priority !== "string" || !ALLOWED_PRIORITIES.has(parsed.priority)) {
+    errors.push(`invalid_priority:${parsed.priority}`);
+  }
+  if (typeof parsed.confidence !== "number" || !Number.isFinite(parsed.confidence)) {
+    errors.push("confidence_must_be_number");
+  } else if (parsed.confidence < 0 || parsed.confidence > 1) {
     errors.push("confidence_out_of_range");
   }
-  if (!ALLOWED_ACTIONS.has(parsed.recommended_action)) {
+  if (typeof parsed.recommended_action !== "string" || !ALLOWED_ACTIONS.has(parsed.recommended_action)) {
     errors.push(`invalid_action:${parsed.recommended_action}`);
   }
-  if (CONSEQUENTIAL_ACTIONS.has(parsed.recommended_action) && !parsed.requires_hitl) {
-    errors.push("consequential_action_must_require_hitl");
+  if (typeof parsed.draft_response !== "string" || !parsed.draft_response.trim()) {
+    errors.push("draft_response_must_be_non_empty_string");
   }
-  const leaked = scrubPii(parsed.draft_response || "").redactions;
-  if (leaked.length > 0) errors.push(`unredacted_pii_in_output:${leaked.length}`);
+  if (typeof parsed.requires_hitl !== "boolean") {
+    errors.push("requires_hitl_must_be_boolean");
+  }
+  if (
+    !Array.isArray(parsed.reasoning_tags) ||
+    parsed.reasoning_tags.length === 0 ||
+    !parsed.reasoning_tags.every((tag) => typeof tag === "string" && tag.trim())
+  ) {
+    errors.push("reasoning_tags_must_be_non_empty_string_list");
+  }
+
+  if (errors.length === 0) {
+    if (CONSEQUENTIAL_ACTIONS.has(parsed.recommended_action) && !parsed.requires_hitl) {
+      errors.push("consequential_action_must_require_hitl");
+    }
+    const leaked = scrubPii(parsed.draft_response).redactions;
+    if (leaked.length > 0) errors.push(`unredacted_pii_in_output:${leaked.length}`);
+  }
   return { ok: errors.length === 0, parsed: errors.length === 0 ? parsed : null, errors };
 }
 
@@ -377,10 +409,19 @@ class SandboxOrchestrator {
     };
     const trace = [];
 
-    // Stage 1: PII Scrubber
+    // Stage 1: PII Scrubber across all ticket fields
+    const sTicketId = scrubPii(ticket_id);
+    const sAccountId = scrubPii(account_id);
     const sSubj = scrubPii(subject);
     const sBody = scrubPii(body);
-    const redactions = [...sSubj.redactions, ...sBody.redactions];
+    const safeTicketId = sTicketId.scrubbed;
+    const safeAccountId = sAccountId.scrubbed;
+    const redactions = [
+      ...sTicketId.redactions,
+      ...sAccountId.redactions,
+      ...sSubj.redactions,
+      ...sBody.redactions,
+    ];
     this.metrics.pii_redactions += redactions.length;
     dag[1] = {
       state: redactions.length > 0 ? "warn" : "pass",
@@ -389,14 +430,14 @@ class SandboxOrchestrator {
     trace.push({ node: "1_pii_scrubber", redaction_count: redactions.length, kinds: redactions.map((r) => r.kind) });
 
     // Stage 2: Injection Gate
-    const inj = detectInjection(`${sSubj.scrubbed}\n${sBody.scrubbed}`);
+    const inj = detectInjection(`${safeTicketId}\n${safeAccountId}\n${sSubj.scrubbed}\n${sBody.scrubbed}`);
     if (inj.flagged) {
       this.metrics.injections_quarantined += 1;
       dag[2] = { state: "block", label: "quarantined" };
       trace.push({ node: "2_injection_policy_gate", status: "quarantined", matched_rules: inj.matched_rules });
       const run = {
-        ticket_id,
-        account_id,
+        ticket_id: safeTicketId,
+        account_id: safeAccountId,
         scrubbed_subject: sSubj.scrubbed,
         scrubbed_body: sBody.scrubbed,
         route: "quarantine",
@@ -415,13 +456,13 @@ class SandboxOrchestrator {
       dag[3] = { state: "block", label: "circuit open -> DLQ" };
       const dlqItem = {
         dlq_id: `dlq_${String(this.dlq.length + 1).padStart(4, "0")}`,
-        ticket_id,
-        account_id,
+        ticket_id: safeTicketId,
+        account_id: safeAccountId,
         reason: "circuit_breaker_open",
       };
       this.dlq.push(dlqItem);
       trace.push({ node: "fallback_dlq", ...dlqItem });
-      const run = { ticket_id, account_id, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
+      const run = { ticket_id: safeTicketId, account_id: safeAccountId, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
       this.runs.push(run);
       return run;
     }
@@ -432,8 +473,8 @@ class SandboxOrchestrator {
       let res;
       try {
         res = mockModelCall({
-          ticket_id,
-          account_id,
+          ticket_id: safeTicketId,
+          account_id: safeAccountId,
           subject: sSubj.scrubbed,
           scrubbed_body: sBody.scrubbed,
           attempt,
@@ -445,13 +486,13 @@ class SandboxOrchestrator {
         dag[3] = { state: "block", label: "provider timeout -> DLQ" };
         const dlqItem = {
           dlq_id: `dlq_${String(this.dlq.length + 1).padStart(4, "0")}`,
-          ticket_id,
-          account_id,
+          ticket_id: safeTicketId,
+          account_id: safeAccountId,
           reason: err.message,
         };
         this.dlq.push(dlqItem);
         trace.push({ node: "3_model_inference", status: "provider_error", error: err.message, circuit_open: this.cbOpen });
-        const run = { ticket_id, account_id, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
+        const run = { ticket_id: safeTicketId, account_id: safeAccountId, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
         this.runs.push(run);
         return run;
       }
@@ -475,13 +516,13 @@ class SandboxOrchestrator {
       dag[3] = { state: "block", label: "schema fail -> DLQ" };
       const dlqItem = {
         dlq_id: `dlq_${String(this.dlq.length + 1).padStart(4, "0")}`,
-        ticket_id,
-        account_id,
+        ticket_id: safeTicketId,
+        account_id: safeAccountId,
         reason: `schema_validation_exhausted: ${lastErrors.join("; ")}`,
       };
       this.dlq.push(dlqItem);
       trace.push({ node: "fallback_dlq", ...dlqItem });
-      const run = { ticket_id, account_id, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
+      const run = { ticket_id: safeTicketId, account_id: safeAccountId, scrubbed_subject: sSubj.scrubbed, scrubbed_body: sBody.scrubbed, route: "manual_review_fallback", status: "dlq_fallback", dag, trace };
       this.runs.push(run);
       return run;
     }
@@ -500,8 +541,8 @@ class SandboxOrchestrator {
     let approval = null;
     if (needsHitl) {
       const actionPayload = {
-        ticket_id,
-        account_id,
+        ticket_id: safeTicketId,
+        account_id: safeAccountId,
         recommended_action: validated.recommended_action,
         draft_response: validated.draft_response,
         priority: validated.priority,
@@ -509,8 +550,8 @@ class SandboxOrchestrator {
       const draftHash = await computeDraftHash(actionPayload);
       approval = {
         approval_id: `apr_${String(this.approvals.length + 1).padStart(4, "0")}`,
-        ticket_id,
-        account_id,
+        ticket_id: safeTicketId,
+        account_id: safeAccountId,
         action_payload: actionPayload,
         draft_hash: draftHash,
         status: "pending_human_approval",
@@ -527,8 +568,8 @@ class SandboxOrchestrator {
     }
 
     const run = {
-      ticket_id,
-      account_id,
+      ticket_id: safeTicketId,
+      account_id: safeAccountId,
       scrubbed_subject: sSubj.scrubbed,
       scrubbed_body: sBody.scrubbed,
       route,
@@ -544,49 +585,54 @@ class SandboxOrchestrator {
 
   async approve(approvalId, { simulateTamper = false } = {}) {
     const rec = this.approvals.find((a) => a.approval_id === approvalId);
-    if (!rec || rec.status !== "pending_human_approval") return null;
+    if (!rec || rec.status !== "pending_human_approval" || rec._inFlight) return null;
+    rec._inFlight = true;
+    try {
+      const payloadToExecute = simulateTamper
+        ? { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" }
+        : rec.action_payload;
+      const verifyHash = await computeDraftHash(payloadToExecute);
+      if (rec.status !== "pending_human_approval") return null;
+      if (verifyHash !== rec.draft_hash) {
+        this.metrics.tamper_blocked += 1;
+        return {
+          blocked: true,
+          reason: "Fail-closed: SHA-256 draft_hash mismatch detected (tampered payload rejected before execution)",
+          expected_hash: rec.draft_hash,
+          computed_hash: verifyHash,
+        };
+      }
 
-    const payloadToExecute = simulateTamper
-      ? { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" }
-      : rec.action_payload;
-    const verifyHash = await computeDraftHash(payloadToExecute);
-    if (verifyHash !== rec.draft_hash) {
-      this.metrics.tamper_blocked += 1;
-      return {
-        blocked: true,
-        reason: "Fail-closed: SHA-256 draft_hash mismatch detected (tampered payload rejected before execution)",
-        expected_hash: rec.draft_hash,
-        computed_hash: verifyHash,
+      rec.status = "approved";
+      rec.reviewer_id = "operator_demo_01";
+      this.metrics.hitl_approved += 1;
+      const exec = {
+        execution_id: `exec_${String(this.executions.length + 1).padStart(4, "0")}`,
+        approval_id: rec.approval_id,
+        ticket_id: rec.ticket_id,
+        account_id: rec.account_id,
+        action: rec.action_payload.recommended_action,
+        draft_hash: verifyHash,
+        status: "executed",
+        rollback: null,
       };
-    }
+      rec.execution_id = exec.execution_id;
+      this.executions.push(exec);
 
-    rec.status = "approved";
-    rec.reviewer_id = "operator_demo_01";
-    this.metrics.hitl_approved += 1;
-    const exec = {
-      execution_id: `exec_${String(this.executions.length + 1).padStart(4, "0")}`,
-      approval_id: rec.approval_id,
-      ticket_id: rec.ticket_id,
-      account_id: rec.account_id,
-      action: rec.action_payload.recommended_action,
-      draft_hash: verifyHash,
-      status: "executed",
-      rollback: null,
-    };
-    rec.execution_id = exec.execution_id;
-    this.executions.push(exec);
-
-    const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === approvalId);
-    if (matchingRun) {
-      matchingRun.dag[5] = { state: "pass", label: "approved (hash ok)" };
-      matchingRun.dag[6] = { state: "pass", label: "executed" };
+      const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === approvalId);
+      if (matchingRun) {
+        matchingRun.dag[5] = { state: "pass", label: "approved (hash ok)" };
+        matchingRun.dag[6] = { state: "pass", label: "executed" };
+      }
+      return exec;
+    } finally {
+      rec._inFlight = false;
     }
-    return exec;
   }
 
   reject(approvalId) {
     const rec = this.approvals.find((a) => a.approval_id === approvalId);
-    if (!rec || rec.status !== "pending_human_approval") return null;
+    if (!rec || rec.status !== "pending_human_approval" || rec._inFlight) return null;
     rec.status = "rejected";
     rec.reviewer_id = "operator_demo_01";
     this.metrics.hitl_rejected += 1;
@@ -608,7 +654,7 @@ class SandboxOrchestrator {
       reason: "Operator rollback executed from ledger",
     };
     this.metrics.rollbacks += 1;
-    const matchingRun = [...this.runs].reverse().find((r) => r.ticket_id === exec.ticket_id);
+    const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === exec.approval_id);
     if (matchingRun) {
       matchingRun.dag[6] = { state: "warn", label: "rolled back" };
     }
@@ -899,9 +945,9 @@ const WALKTHROUGH_STEPS = [
     },
   },
   {
-    title: "Cryptographic HITL Approval + Tested Rollback",
+    title: "Simulated Operator HITL Approval + Tested Rollback (Auto-Play)",
     narration:
-      "Operator approves TKT-1002 with matching SHA-256 hash, executes cleanly via ExecutionGateway, and triggers deterministic Rollback in the ledger. Final invariant: 0 unauthorized external actions.",
+      "Auto-play simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002 to demonstrate the full lifecycle; in manual mode these controls require direct operator clicks. Final invariant: 0 unauthorized external actions.",
     action: async () => {
       const exec = await orch.approve(wtHighValueApprovalId);
       const rolled = exec ? orch.rollback(exec.execution_id) : null;
@@ -929,7 +975,7 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   walkthroughIdx = index;
   const step = WALKTHROUGH_STEPS[index];
   document.getElementById("walkthrough-panel").hidden = false;
-  document.getElementById("wt-step-tag").textContent = `Step ${index + 1} / ${WALKTHROUGH_STEPS.length}`;
+  document.getElementById("wt-step-tag").textContent = `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Accelerated ~16s preview of 90s script)`;
   document.getElementById("wt-title").textContent = step.title;
   document.getElementById("wt-narration").textContent = step.narration;
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;

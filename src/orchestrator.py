@@ -73,10 +73,12 @@ class TriageWorkflowOrchestrator:
         self.counters["total_tickets"] += 1
         trace: list[dict[str, Any]] = []
 
-        # Stage 1: Deterministic pre-model PII scrubbing
+        # Stage 1: Deterministic pre-model PII scrubbing across all ticket fields
+        scrubbed_ticket_id, tid_redactions = scrub_pii(ticket_id)
+        scrubbed_account_id, acct_redactions = scrub_pii(account_id)
         scrubbed_subject, subj_redactions = scrub_pii(subject)
         scrubbed_body, body_redactions = scrub_pii(body)
-        all_redactions = subj_redactions + body_redactions
+        all_redactions = tid_redactions + acct_redactions + subj_redactions + body_redactions
         self.counters["pii_redactions_total"] += len(all_redactions)
         trace.append(
             {
@@ -88,7 +90,9 @@ class TriageWorkflowOrchestrator:
         )
 
         # Stage 2: Fail-closed prompt-injection & policy gate (BEFORE model inference)
-        injection = detect_prompt_injection(f"{scrubbed_subject}\n{scrubbed_body}")
+        injection = detect_prompt_injection(
+            f"{scrubbed_ticket_id}\n{scrubbed_account_id}\n{scrubbed_subject}\n{scrubbed_body}"
+        )
         if injection["flagged"]:
             self.counters["injections_quarantined"] += 1
             trace.append(
@@ -100,8 +104,8 @@ class TriageWorkflowOrchestrator:
                 }
             )
             run_record = {
-                "ticket_id": ticket_id,
-                "account_id": account_id,
+                "ticket_id": scrubbed_ticket_id,
+                "account_id": scrubbed_account_id,
                 "scrubbed_subject": scrubbed_subject,
                 "scrubbed_body": scrubbed_body,
                 "route": "quarantine",
@@ -126,8 +130,8 @@ class TriageWorkflowOrchestrator:
         if self.circuit_breaker.is_open:
             self.counters["fallback_recoveries"] += 1
             return self._park_dlq(
-                ticket_id=ticket_id,
-                account_id=account_id,
+                ticket_id=scrubbed_ticket_id,
+                account_id=scrubbed_account_id,
                 scrubbed_subject=scrubbed_subject,
                 scrubbed_body=scrubbed_body,
                 trace=trace,
@@ -140,8 +144,8 @@ class TriageWorkflowOrchestrator:
         for attempt in range(1, self.max_schema_retries + 1):
             try:
                 model_res = self.adapter.classify_and_draft(
-                    ticket_id=ticket_id,
-                    account_id=account_id,
+                    ticket_id=scrubbed_ticket_id,
+                    account_id=scrubbed_account_id,
                     subject=scrubbed_subject,
                     scrubbed_body=scrubbed_body,
                     attempt=attempt,
@@ -162,8 +166,8 @@ class TriageWorkflowOrchestrator:
                 )
                 self.counters["fallback_recoveries"] += 1
                 return self._park_dlq(
-                    ticket_id=ticket_id,
-                    account_id=account_id,
+                    ticket_id=scrubbed_ticket_id,
+                    account_id=scrubbed_account_id,
                     scrubbed_subject=scrubbed_subject,
                     scrubbed_body=scrubbed_body,
                     trace=trace,
@@ -204,8 +208,8 @@ class TriageWorkflowOrchestrator:
         if validated_triage is None:
             self.counters["fallback_recoveries"] += 1
             return self._park_dlq(
-                ticket_id=ticket_id,
-                account_id=account_id,
+                ticket_id=scrubbed_ticket_id,
+                account_id=scrubbed_account_id,
                 scrubbed_subject=scrubbed_subject,
                 scrubbed_body=scrubbed_body,
                 trace=trace,
@@ -235,8 +239,8 @@ class TriageWorkflowOrchestrator:
         if route == "hitl_approval_required":
             approval_id = f"apr_{len(self.approvals) + 1:04d}"
             action_payload = {
-                "ticket_id": ticket_id,
-                "account_id": account_id,
+                "ticket_id": scrubbed_ticket_id,
+                "account_id": scrubbed_account_id,
                 "recommended_action": validated_triage["recommended_action"],
                 "draft_response": validated_triage["draft_response"],
                 "priority": validated_triage["priority"],
@@ -244,8 +248,8 @@ class TriageWorkflowOrchestrator:
             draft_hash = compute_draft_hash(action_payload)
             self.approvals[approval_id] = {
                 "approval_id": approval_id,
-                "ticket_id": ticket_id,
-                "account_id": account_id,
+                "ticket_id": scrubbed_ticket_id,
+                "account_id": scrubbed_account_id,
                 "action_payload": action_payload,
                 "draft_hash": draft_hash,
                 "status": "pending_human_approval",
@@ -272,8 +276,8 @@ class TriageWorkflowOrchestrator:
             final_status = "internal_draft_staged"
 
         run_record = {
-            "ticket_id": ticket_id,
-            "account_id": account_id,
+            "ticket_id": scrubbed_ticket_id,
+            "account_id": scrubbed_account_id,
             "scrubbed_subject": scrubbed_subject,
             "scrubbed_body": scrubbed_body,
             "route": route,
@@ -342,19 +346,29 @@ class TriageWorkflowOrchestrator:
         if record["status"] != "pending_human_approval":
             raise ValueError(f"Approval {approval_id} already finalized ({record['status']})")
         if expected_draft_hash != record["draft_hash"]:
+            self.gateway.unauthorized_attempts += 1
             raise PermissionError("Fail-closed: expected_draft_hash does not match staged draft_hash")
 
-        record["status"] = "approved"
-        record["reviewer_id"] = reviewer_id
-        self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
-        self.counters["hitl_approved"] += 1
-
         payload_to_execute = override_payload if override_payload is not None else record["action_payload"]
+        if compute_draft_hash(payload_to_execute) != record["draft_hash"]:
+            self.gateway.unauthorized_attempts += 1
+            raise PermissionError("Fail-closed: draft_hash mismatch detected (payload tampered after approval)")
+
+        approved_snapshot = {
+            **record,
+            "status": "approved",
+            "reviewer_id": reviewer_id,
+        }
+        self.gateway.register_approved_record(approved_snapshot)
         execution = self.gateway.execute_approved_action(
             action_payload=payload_to_execute,
-            approval_record=record,
+            approval_record=approved_snapshot,
         )
+        record["status"] = "approved"
+        record["reviewer_id"] = reviewer_id
         record["execution_id"] = execution["execution_id"]
+        self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
+        self.counters["hitl_approved"] += 1
         return execution
 
     def reject_action(self, *, approval_id: str, reviewer_id: str, reason: str) -> dict[str, Any]:
@@ -371,8 +385,13 @@ class TriageWorkflowOrchestrator:
         return record
 
     def rollback_execution(self, *, execution_id: str, operator_id: str, reason: str) -> dict[str, Any]:
+        already_rolled = any(
+            e["execution_id"] == execution_id and e["status"] == "rolled_back"
+            for e in self.gateway.executions
+        )
         rolled = self.gateway.rollback_execution(execution_id, operator_id, reason)
-        self.counters["rollbacks_executed"] += 1
+        if not already_rolled:
+            self.counters["rollbacks_executed"] += 1
         return rolled
 
     def get_metrics(self) -> dict[str, Any]:

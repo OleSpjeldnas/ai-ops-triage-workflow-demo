@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -15,7 +16,7 @@ from typing import Any
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")
 _API_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b")
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b")
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b", re.IGNORECASE)
 _TAX_ID_RE = re.compile(r"\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE)
 
 _REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
@@ -128,16 +129,16 @@ def validate_triage_schema(raw_output: str) -> tuple[bool, dict[str, Any] | None
     if errors:
         return False, None, errors
 
-    if parsed["category"] not in ALLOWED_CATEGORIES:
+    if not isinstance(parsed["category"], str) or parsed["category"] not in ALLOWED_CATEGORIES:
         errors.append(f"invalid_category: {parsed['category']}")
-    if parsed["priority"] not in ALLOWED_PRIORITIES:
+    if not isinstance(parsed["priority"], str) or parsed["priority"] not in ALLOWED_PRIORITIES:
         errors.append(f"invalid_priority: {parsed['priority']}")
     if not isinstance(parsed["confidence"], (int, float)) or isinstance(parsed["confidence"], bool):
         errors.append("confidence_must_be_number")
-    elif not (0.0 <= float(parsed["confidence"]) <= 1.0):
+    elif not math.isfinite(float(parsed["confidence"])) or not (0.0 <= float(parsed["confidence"]) <= 1.0):
         errors.append("confidence_out_of_range")
 
-    if parsed["recommended_action"] not in ALLOWED_ACTIONS:
+    if not isinstance(parsed["recommended_action"], str) or parsed["recommended_action"] not in ALLOWED_ACTIONS:
         errors.append(f"invalid_recommended_action: {parsed['recommended_action']}")
     if not isinstance(parsed["draft_response"], str) or not parsed["draft_response"].strip():
         errors.append("draft_response_must_be_non_empty_string")
