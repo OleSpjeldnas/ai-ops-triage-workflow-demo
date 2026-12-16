@@ -105,7 +105,7 @@ const REDACTION_RULES = [
   { kind: "email", regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, token: "[REDACTED_EMAIL]" },
   {
     kind: "phone",
-    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)/g,
+    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))/g,
     token: "[REDACTED_PHONE]",
   },
 ];
@@ -650,6 +650,7 @@ class SandboxOrchestrator {
 
       const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === approvalId);
       if (matchingRun) {
+        matchingRun.status = "executed";
         matchingRun.dag[5] = { state: "pass", label: "approved (hash ok)" };
         matchingRun.dag[6] = { state: "pass", label: "executed" };
       }
@@ -667,6 +668,7 @@ class SandboxOrchestrator {
     this.metrics.hitl_rejected += 1;
     const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === approvalId);
     if (matchingRun) {
+      matchingRun.status = "rejected_by_human";
       matchingRun.dag[5] = { state: "block", label: "rejected by human" };
       matchingRun.dag[6] = { state: "block", label: "halted" };
     }
@@ -685,6 +687,7 @@ class SandboxOrchestrator {
     this.metrics.rollbacks += 1;
     const matchingRun = [...this.runs].reverse().find((r) => r.approval_id === exec.approval_id);
     if (matchingRun) {
+      matchingRun.status = "rolled_back";
       matchingRun.dag[6] = { state: "warn", label: "rolled back" };
     }
     return exec;
@@ -693,10 +696,24 @@ class SandboxOrchestrator {
 
 async function executeWalkthroughStep6(orch, approvalId, { autoAdvance } = { autoAdvance: true }) {
   if (!autoAdvance) {
-    const rec = orch.approvals.find((a) => a.approval_id === approvalId) || null;
+    let resolvedId = approvalId;
+    let rec = resolvedId ? orch.approvals.find((a) => a.approval_id === resolvedId) || null : null;
+    if (!rec) {
+      rec =
+        [...orch.approvals]
+          .reverse()
+          .find((a) => a.ticket_id === PRESETS[1].ticket_id && a.status === "pending_human_approval") || null;
+      resolvedId = rec ? rec.approval_id : null;
+    }
+    if (!rec) {
+      const staged = await orch.processTicket(PRESETS[1]);
+      if (staged && staged.aborted) return staged;
+      resolvedId = staged.approval_id;
+      rec = orch.approvals.find((a) => a.approval_id === resolvedId) || null;
+    }
     return {
       mode: "manual_operator_control",
-      approval_id: approvalId,
+      approval_id: resolvedId,
       approval_status: rec ? rec.status : "not_staged",
       instruction:
         "Manual pacing preserves fail-closed human control: click Approve & Execute in the HITL Approval Gate, then click Trigger Rollback in the Execution & Rollback Ledger.",
@@ -730,6 +747,7 @@ let walkthroughTimer = null;
 let walkthroughIdx = -1;
 let walkthroughRunId = 0;
 let wtHighValueApprovalId = null;
+let activeStep5StagePromise = null;
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -850,16 +868,30 @@ function renderAll() {
 
     hitlEl.querySelectorAll("button[data-approve]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const res = await orch.approve(btn.getAttribute("data-approve"));
+        const approvalId = btn.getAttribute("data-approve");
+        const res = await orch.approve(approvalId);
         if (!res) return;
+        const matchingRun = [...orch.runs].reverse().find((r) => r.approval_id === approvalId);
+        if (matchingRun) {
+          updateDag(matchingRun.dag, `HITL Approved & Executed: ${matchingRun.ticket_id} (${matchingRun.status})`);
+        } else if (currentDag) {
+          updateDag(currentDag);
+        }
         showTrace("HITL Approved & Executed (SHA-256 Verified)", res);
-        if (currentDag) updateDag(currentDag);
         renderAll();
       });
     });
     hitlEl.querySelectorAll("button[data-reject]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const res = orch.reject(btn.getAttribute("data-reject"));
+        const approvalId = btn.getAttribute("data-reject");
+        const res = orch.reject(approvalId);
+        if (!res) return;
+        const matchingRun = [...orch.runs].reverse().find((r) => r.approval_id === approvalId);
+        if (matchingRun) {
+          updateDag(matchingRun.dag, `HITL Rejected: ${matchingRun.ticket_id} (${matchingRun.status})`);
+        } else if (currentDag) {
+          updateDag(currentDag);
+        }
         showTrace("HITL Rejected (Halted Fail-Closed)", res);
         renderAll();
       });
@@ -905,6 +937,13 @@ function renderAll() {
     execEl.querySelectorAll("button[data-rollback]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const res = orch.rollback(btn.getAttribute("data-rollback"));
+        if (!res) return;
+        const matchingRun = [...orch.runs].reverse().find((r) => r.approval_id === res.approval_id);
+        if (matchingRun) {
+          updateDag(matchingRun.dag, `Rollback Executed: ${matchingRun.ticket_id} (${matchingRun.status})`);
+        } else if (currentDag) {
+          updateDag(currentDag);
+        }
         showTrace("Rollback Executed cleanly", res);
         renderAll();
       });
@@ -946,9 +985,11 @@ function renderAll() {
       .map((r, idx) => {
         const realIdx = orch.runs.length - 1 - idx;
         const pillClass =
-          r.route === "quarantine" || r.route === "manual_review_fallback"
+          r.status === "quarantined_fail_closed" ||
+          r.status === "dlq_fallback" ||
+          r.status === "rejected_by_human"
             ? "pill-danger"
-            : r.route === "hitl_approval_required"
+            : r.status === "pending_hitl_approval" || r.status === "rolled_back"
               ? "pill-warn"
               : "pill-ok";
         return `
@@ -1003,10 +1044,17 @@ const WALKTHROUGH_STEPS = [
     title: "High-Value SLA Credit -> Mandatory HITL Gate",
     narration:
       "Processing TKT-1002 ($2,400 SLA credit): routed to the Mandatory HITL Gate bound to a canonical SHA-256 draft_hash. Testing tamper protection first blocks mutated payloads fail-closed.",
-    action: async () => {
-      const run = await orch.processTicket(PRESETS[1]);
+    action: async ({ isStale } = {}) => {
+      const stagePromise = orch.processTicket(PRESETS[1]);
+      activeStep5StagePromise = stagePromise;
+      const run = await stagePromise;
+      if (activeStep5StagePromise === stagePromise) {
+        activeStep5StagePromise = null;
+      }
+      if (run.aborted || (isStale && isStale())) return { aborted: true };
       wtHighValueApprovalId = run.approval_id;
       const tamperCheck = await orch.approve(wtHighValueApprovalId, { simulateTamper: true });
+      if (isStale && isStale()) return { aborted: true };
       return { staged_run: run, tamper_check: tamperCheck };
     },
   },
@@ -1014,13 +1062,24 @@ const WALKTHROUGH_STEPS = [
     title: "HITL Approval Gate + Tested Rollback",
     narration:
       "In auto-play preview, Step 6 simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002; in manual mode, operator clicks are required directly in the HITL panel and Execution Ledger. Final invariant: 0 unauthorized external actions.",
-    action: async ({ autoAdvance } = { autoAdvance: true }) =>
-      executeWalkthroughStep6(orch, wtHighValueApprovalId, { autoAdvance }),
+    action: async ({ autoAdvance, isStale } = { autoAdvance: true }) => {
+      if (!autoAdvance && activeStep5StagePromise) {
+        const staged = await activeStep5StagePromise;
+        if (isStale && isStale()) return { aborted: true };
+        if (staged && !staged.aborted && staged.approval_id) {
+          wtHighValueApprovalId = staged.approval_id;
+        }
+      }
+      const res = await executeWalkthroughStep6(orch, wtHighValueApprovalId, { autoAdvance });
+      if (res && res.approval_id) wtHighValueApprovalId = res.approval_id;
+      return res;
+    },
   },
 ];
 
 function stopWalkthrough() {
   walkthroughRunId += 1;
+  activeStep5StagePromise = null;
   if (walkthroughTimer) {
     clearTimeout(walkthroughTimer);
     walkthroughTimer = null;
@@ -1029,7 +1088,11 @@ function stopWalkthrough() {
 }
 
 async function runWalkthroughStep(index, autoAdvance = true) {
-  const runId = walkthroughRunId;
+  if (walkthroughTimer) {
+    clearTimeout(walkthroughTimer);
+    walkthroughTimer = null;
+  }
+  const runId = ++walkthroughRunId;
   if (index >= WALKTHROUGH_STEPS.length) {
     stopWalkthrough();
     document.getElementById("wt-step-tag").textContent = "Complete (6 / 6)";
@@ -1051,7 +1114,7 @@ async function runWalkthroughStep(index, autoAdvance = true) {
       : step.narration;
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
 
-  const res = await step.action({ autoAdvance });
+  const res = await step.action({ autoAdvance, isStale: () => runId !== walkthroughRunId });
   if (runId !== walkthroughRunId || (res && res.aborted)) {
     return;
   }

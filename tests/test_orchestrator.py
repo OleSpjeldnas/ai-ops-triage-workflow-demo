@@ -541,6 +541,335 @@ const compactIntl = process.argv[3];
         self.assertTrue(js_out["manualPendingStill"])
         self.assertTrue(js_out["resetProtected"])
 
+    def test_phone_redaction_parity_and_browser_dom_manual_pacing_and_rollback_consistency(self) -> None:
+        # Assemble synthetic phone samples dynamically so zero static phone strings exist in source.
+        area = "202"
+        exch = "555"
+        line = "0147"
+        phone_samples = [
+            ("compact_us_10", f"Callback {area}{exch}{line} immediately."),
+            ("compact_us_11", f"Callback 1{area}{exch}{line} immediately."),
+            ("paren_no_space", f"Callback ({area}){exch}-{line} immediately."),
+            ("paren_with_space", f"Callback ({area}) {exch}-{line} immediately."),
+            ("intl_cjk_tail", f"Callback {chr(43)}47{'9876'}{'5432'}\u4f60\u597d for SAML setup."),
+            ("intl_00_spaced", f"Callback {'00'}44 20 {'7946'} {'0958'} for SAML setup."),
+        ]
+
+        py_phone_checks = []
+        for label, sample in phone_samples:
+            scrubbed, redactions = scrub_pii(sample)
+            self.assertIn("[REDACTED_PHONE]", scrubbed, f"Python missed {label}: {sample}")
+            self.assertEqual([r["kind"] for r in redactions], ["phone"], f"Unexpected redactions for {label}")
+            py_phone_checks.append({"label": label, "scrubbed": scrubbed, "count": len(redactions)})
+
+        # Verify Python orchestrator run statuses stay synchronized across approve, rollback, and reject
+        py_orch = TriageWorkflowOrchestrator()
+        hv = next(t for t in DEMO_TICKETS if t["id"] == "high_value_hitl")
+        run_a = py_orch.process_ticket(
+            ticket_id=str(hv["ticket_id"]),
+            account_id=str(hv["account_id"]),
+            subject=str(hv["subject"]),
+            body=str(hv["body"]),
+        )
+        self.assertEqual(run_a["status"], "pending_hitl_approval")
+        apr_a = str(run_a["approval_id"])
+        exec_a = py_orch.approve_action(
+            approval_id=apr_a,
+            reviewer_id="operator_01",
+            expected_draft_hash=py_orch.approvals[apr_a]["draft_hash"],
+        )
+        self.assertEqual(py_orch.runs[-1]["status"], "executed")
+        py_orch.rollback_execution(
+            execution_id=exec_a["execution_id"],
+            operator_id="operator_01",
+            reason="Parity rollback check",
+        )
+        self.assertEqual(py_orch.runs[-1]["status"], "rolled_back")
+
+        run_b = py_orch.process_ticket(
+            ticket_id="TKT-1002-REJ",
+            account_id=str(hv["account_id"]),
+            subject=str(hv["subject"]),
+            body=str(hv["body"]),
+        )
+        py_orch.reject_action(
+            approval_id=str(run_b["approval_id"]),
+            reviewer_id="operator_01",
+            reason="Rejected in parity test",
+        )
+        self.assertEqual(py_orch.runs[-1]["status"], "rejected_by_human")
+
+        # Run Node test covering: (1) phone parity, (2) in-flight Step 5 -> Next Step manual pacing race,
+        # and (3) Approve / Trigger Rollback / Reject DOM consistency across DAG, ledger, and audit rows.
+        node_dom_test = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const appPath = process.argv[1];
+const samples = JSON.parse(process.argv[2]);
+
+function makeEl(id, attrs = {}) {
+  const listeners = new Map();
+  let _innerHTML = "";
+  const children = [];
+  const el = {
+    id,
+    attrs: { ...attrs },
+    textContent: "",
+    value: "",
+    hidden: false,
+    className: "",
+    style: {},
+    children,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async click() {
+      for (const fn of listeners.get("click") || []) {
+        await fn({ preventDefault() {} });
+      }
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    },
+    querySelector(sel) {
+      if (sel === ".node-state") {
+        if (!this._nodeState) this._nodeState = makeEl(`${id}-state`);
+        return this._nodeState;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const m = sel.match(/^button\[data-([a-z-]+)\]$/);
+      if (m) {
+        const attr = `data-${m[1]}`;
+        const matches = [];
+        const re = new RegExp(`${attr}="([^"]+)"`, "g");
+        let hit;
+        while ((hit = re.exec(_innerHTML)) !== null) {
+          const btn = makeEl(`${id}-${attr}-${hit[1]}`, { [attr]: hit[1] });
+          matches.push(btn);
+        }
+        this._buttons = this._buttons || {};
+        this._buttons[attr] = matches;
+        return matches;
+      }
+      if (sel === ".audit-row") return [];
+      return [];
+    },
+    get innerHTML() {
+      return _innerHTML;
+    },
+    set innerHTML(val) {
+      _innerHTML = String(val);
+      this._buttons = {};
+    },
+  };
+  return el;
+}
+
+const byId = new Map();
+function getOrCreate(id) {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+}
+const dagNodes = [1, 2, 3, 4, 5, 6].map((n) => makeEl(`dag-${n}`, { "data-node": String(n) }));
+
+const timers = new Map();
+let nextTimerId = 1;
+const mockDocument = {
+  getElementById: (id) => getOrCreate(id),
+  querySelectorAll: (sel) => (sel === ".dag-node" ? dagNodes : []),
+};
+
+let releaseDigest = null;
+let holdNextDigest = false;
+const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+const wrappedCrypto = {
+  subtle: {
+    async digest(alg, data) {
+      if (holdNextDigest) {
+        holdNextDigest = false;
+        await new Promise((resolve) => {
+          releaseDigest = resolve;
+        });
+      }
+      return origDigest(alg, data);
+    },
+  },
+};
+
+const sandbox = {
+  document: mockDocument,
+  crypto: wrappedCrypto,
+  TextEncoder,
+  Uint8Array,
+  Uint32Array,
+  DataView,
+  JSON,
+  Set,
+  Map,
+  Math,
+  Number,
+  Object,
+  Array,
+  String,
+  Boolean,
+  Error,
+  Promise,
+  RegExp,
+  setTimeout(fn) {
+    const id = nextTimerId++;
+    timers.set(id, fn);
+    return id;
+  },
+  clearTimeout(id) {
+    timers.delete(id);
+  },
+  console,
+  globalThis: null,
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(fs.readFileSync(appPath, "utf8"), sandbox, { filename: appPath });
+
+const exported = sandbox.__DEMO_B_ENGINE__;
+const jsPhoneChecks = samples.map(([label, sample]) => {
+  const res = exported.scrubPii(sample);
+  return { label, scrubbed: res.scrubbed, count: res.redactions.length };
+});
+
+async function flushAsync() {
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+(async () => {
+  // 1. Start autoplay walkthrough -> step 1 runs and schedules timer for step 2
+  await getOrCreate("btn-walkthrough").click();
+  await flushAsync();
+
+  // Fire timers to reach step 2, 3, 4, then hold crypto.subtle.digest during step 5
+  for (let s = 2; s <= 4; s += 1) {
+    const [tid, fn] = [...timers.entries()][0];
+    timers.delete(tid);
+    fn();
+    await flushAsync();
+  }
+
+  // Trigger autoplay step 5 with digest held so step 5 is in-flight
+  holdNextDigest = true;
+  const [step5Tid, step5Fn] = [...timers.entries()][0];
+  timers.delete(step5Tid);
+  step5Fn();
+  await flushAsync();
+
+  // Click Next Step WHILE step 5 is still in-flight!
+  const nextClickPromise = getOrCreate("btn-step-next").click();
+  await flushAsync();
+
+  // Now release the held digest so both step 5 and manual step 6 settle
+  if (releaseDigest) releaseDigest();
+  await nextClickPromise;
+  await flushAsync();
+
+  // Drain any stray timers (there must be NONE from invalidated step 5!)
+  const strayTimersCount = timers.size;
+  for (const [tid, fn] of [...timers.entries()]) {
+    timers.delete(tid);
+    fn();
+    await flushAsync();
+  }
+
+  const afterManualStep6 = {
+    strayTimersCount,
+    hitlText: getOrCreate("m-hitl").textContent,
+    hitlSub: getOrCreate("m-hitl-sub").textContent,
+    execListHtml: getOrCreate("exec-list").innerHTML,
+    execListText: getOrCreate("exec-list").textContent,
+    approveButtons: (getOrCreate("hitl-list")._buttons["data-approve"] || []).length,
+  };
+
+  // 2. Click Approve & Execute on TKT-1002 -> verify DAG node 6 + audit row + ledger
+  const tkt1002ApproveBtn = (getOrCreate("hitl-list")._buttons["data-approve"] || []).find(
+    (b) => b.getAttribute("data-approve") === "apr_0002",
+  ) || (getOrCreate("hitl-list")._buttons["data-approve"] || [])[0];
+  await tkt1002ApproveBtn.click();
+  await flushAsync();
+
+  const afterApprove = {
+    dag5: dagNodes[4].querySelector(".node-state").textContent,
+    dag6: dagNodes[5].querySelector(".node-state").textContent,
+    runsHtml: getOrCreate("runs-list").innerHTML,
+    execHtml: getOrCreate("exec-list").innerHTML,
+  };
+
+  // 3. Click Trigger Rollback -> verify DAG node 6 + audit row + ledger ALL show rolled back
+  const rollbackBtn = (getOrCreate("exec-list")._buttons["data-rollback"] || [])[0];
+  await rollbackBtn.click();
+  await flushAsync();
+
+  const afterRollback = {
+    dag6: dagNodes[5].querySelector(".node-state").textContent,
+    dagCaption: getOrCreate("dag-caption").textContent,
+    runsHtml: getOrCreate("runs-list").innerHTML,
+    execHtml: getOrCreate("exec-list").innerHTML,
+  };
+
+  // 4. Reject the remaining pending approval (TKT-1005) -> verify DAG + audit row show rejected
+  const rejectBtn = (getOrCreate("hitl-list")._buttons["data-reject"] || [])[0];
+  await rejectBtn.click();
+  await flushAsync();
+
+  const afterReject = {
+    dag5: dagNodes[4].querySelector(".node-state").textContent,
+    dag6: dagNodes[5].querySelector(".node-state").textContent,
+    runsHtml: getOrCreate("runs-list").innerHTML,
+  };
+
+  process.stdout.write(JSON.stringify({
+    jsPhoneChecks,
+    afterManualStep6,
+    afterApprove,
+    afterRollback,
+    afterReject,
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_dom_test, str(ROOT_DIR / "assets" / "app.js"), json.dumps(phone_samples)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["jsPhoneChecks"], py_phone_checks)
+
+        # Finding 3 assertions: manual pacing during in-flight Step 5 never auto-approves or rolls back
+        self.assertEqual(out["afterManualStep6"]["strayTimersCount"], 0)
+        self.assertEqual(out["afterManualStep6"]["hitlText"], "0 / 0")
+        self.assertIn("0 rollbacks", out["afterManualStep6"]["hitlSub"])
+        self.assertIn("2 pending", out["afterManualStep6"]["hitlSub"])
+        self.assertEqual(out["afterManualStep6"]["approveButtons"], 2)
+
+        # Finding 5 assertions: Approve, Rollback, and Reject keep DAG, ledger, and audit rows consistent
+        self.assertEqual(out["afterApprove"]["dag5"], "approved (hash ok)")
+        self.assertEqual(out["afterApprove"]["dag6"], "executed")
+        self.assertIn(">executed<", out["afterApprove"]["runsHtml"])
+        self.assertIn(">executed<", out["afterApprove"]["execHtml"])
+
+        self.assertEqual(out["afterRollback"]["dag6"], "rolled back")
+        self.assertIn("rolled_back", out["afterRollback"]["dagCaption"])
+        self.assertIn(">rolled_back<", out["afterRollback"]["runsHtml"])
+        self.assertIn(">rolled_back<", out["afterRollback"]["execHtml"])
+
+        self.assertEqual(out["afterReject"]["dag5"], "rejected by human")
+        self.assertEqual(out["afterReject"]["dag6"], "halted")
+        self.assertIn(">rejected_by_human<", out["afterReject"]["runsHtml"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,14 +12,18 @@ import math
 import re
 from typing import Any
 
-# Regex rules compiled once for deterministic pre-model redaction.
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# Regex rules compiled once for deterministic pre-model redaction (ASCII word boundaries match JS parity).
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", re.ASCII)
 _PHONE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)"
+    r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))",
+    re.ASCII,
 )
-_API_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b")
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b", re.IGNORECASE)
-_TAX_ID_RE = re.compile(r"\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE)
+_API_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b", re.ASCII)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b", re.IGNORECASE | re.ASCII)
+_TAX_ID_RE = re.compile(r"\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE | re.ASCII)
 
 _REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("api_key", _API_KEY_RE, "[REDACTED_API_KEY]"),

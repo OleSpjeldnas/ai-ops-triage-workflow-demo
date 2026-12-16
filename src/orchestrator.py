@@ -406,6 +406,10 @@ class TriageWorkflowOrchestrator:
             record["execution_id"] = execution["execution_id"]
             self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
             self.counters["hitl_approved"] += 1
+            for run in reversed(self.runs):
+                if run.get("approval_id") == approval_id:
+                    run["status"] = "executed"
+                    break
             return execution
 
     def reject_action(self, *, approval_id: str, reviewer_id: str, reason: str) -> dict[str, Any]:
@@ -420,6 +424,10 @@ class TriageWorkflowOrchestrator:
             record["rejection_reason"] = reason
             self.counters["hitl_pending"] = max(0, self.counters["hitl_pending"] - 1)
             self.counters["hitl_rejected"] += 1
+            for run in reversed(self.runs):
+                if run.get("approval_id") == approval_id:
+                    run["status"] = "rejected_by_human"
+                    break
             return record
 
     def rollback_execution(self, *, execution_id: str, operator_id: str, reason: str) -> dict[str, Any]:
@@ -429,6 +437,10 @@ class TriageWorkflowOrchestrator:
             )
             if transitioned:
                 self.counters["rollbacks_executed"] += 1
+                for run in reversed(self.runs):
+                    if run.get("approval_id") == rolled.get("approval_id"):
+                        run["status"] = "rolled_back"
+                        break
             return rolled
 
     def get_metrics(self) -> dict[str, Any]:
