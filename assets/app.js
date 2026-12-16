@@ -614,13 +614,26 @@ class SandboxOrchestrator {
   async approve(approvalId, { simulateTamper = false } = {}) {
     const opEpoch = this._epoch;
     const rec = this.approvals.find((a) => a.approval_id === approvalId);
-    if (!rec || rec.status !== "pending_human_approval" || rec._inFlight) return null;
+    if (!rec || rec.status !== "pending_human_approval") return null;
+    if (simulateTamper) {
+      const tamperedPayload = { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" };
+      const verifyHash = await computeDraftHash(tamperedPayload);
+      if (opEpoch !== this._epoch || rec.status !== "pending_human_approval") return null;
+      if (verifyHash !== rec.draft_hash) {
+        this.metrics.tamper_blocked += 1;
+        return {
+          blocked: true,
+          reason: "Fail-closed: SHA-256 draft_hash mismatch detected (tampered payload rejected before execution)",
+          expected_hash: rec.draft_hash,
+          computed_hash: verifyHash,
+        };
+      }
+      return null;
+    }
+    if (rec._inFlight) return null;
     rec._inFlight = true;
     try {
-      const payloadToExecute = simulateTamper
-        ? { ...rec.action_payload, draft_response: "TAMPERED_UNAUTHORIZED_PAYLOAD" }
-        : rec.action_payload;
-      const verifyHash = await computeDraftHash(payloadToExecute);
+      const verifyHash = await computeDraftHash(rec.action_payload);
       if (opEpoch !== this._epoch || rec.status !== "pending_human_approval") return null;
       if (verifyHash !== rec.draft_hash) {
         this.metrics.tamper_blocked += 1;
@@ -694,6 +707,35 @@ class SandboxOrchestrator {
   }
 }
 
+function getManualStep6Copy(approvalStatus, executionStatus) {
+  if (approvalStatus === "rejected") {
+    return {
+      title: "Manual Operator Decision Recorded: HITL Rejected (Halted)",
+      narration:
+        "Operator already rejected TKT-1002 at the Mandatory HITL Gate — external execution remains halted fail-closed with 0 unauthorized actions.",
+    };
+  }
+  if (approvalStatus === "approved" && executionStatus === "rolled_back") {
+    return {
+      title: "Manual Operator Verification Complete: Approved & Rolled Back",
+      narration:
+        "TKT-1002 was approved with verified SHA-256 draft_hash and cleanly compensated via Trigger Rollback. Final invariant: 0 unauthorized external actions.",
+    };
+  }
+  if (approvalStatus === "approved") {
+    return {
+      title: "Manual Operator Action: Verify Rollback in Ledger",
+      narration:
+        "TKT-1002 was approved and executed with verified SHA-256 draft_hash. Click Trigger Rollback in the Execution & Rollback Ledger to verify reversible execution firsthand.",
+    };
+  }
+  return {
+    title: "Manual Operator Action Required: HITL Approval & Rollback",
+    narration:
+      "Manual mode keeps TKT-1002 paused at the Mandatory HITL Gate: click Approve & Execute or Reject below; if approved, click Trigger Rollback in the Execution & Rollback Ledger to verify reversible execution firsthand.",
+  };
+}
+
 async function executeWalkthroughStep6(orch, approvalId, { autoAdvance } = { autoAdvance: true }) {
   if (!autoAdvance) {
     let resolvedId = approvalId;
@@ -702,7 +744,7 @@ async function executeWalkthroughStep6(orch, approvalId, { autoAdvance } = { aut
       rec =
         [...orch.approvals]
           .reverse()
-          .find((a) => a.ticket_id === PRESETS[1].ticket_id && a.status === "pending_human_approval") || null;
+          .find((a) => a.ticket_id === PRESETS[1].ticket_id) || null;
       resolvedId = rec ? rec.approval_id : null;
     }
     if (!rec) {
@@ -711,12 +753,17 @@ async function executeWalkthroughStep6(orch, approvalId, { autoAdvance } = { aut
       resolvedId = staged.approval_id;
       rec = orch.approvals.find((a) => a.approval_id === resolvedId) || null;
     }
+    const exec =
+      rec && rec.execution_id ? orch.executions.find((e) => e.execution_id === rec.execution_id) || null : null;
+    const approvalStatus = rec ? rec.status : "not_staged";
+    const executionStatus = exec ? exec.status : null;
+    const copy = getManualStep6Copy(approvalStatus, executionStatus);
     return {
       mode: "manual_operator_control",
       approval_id: resolvedId,
-      approval_status: rec ? rec.status : "not_staged",
-      instruction:
-        "Manual pacing preserves fail-closed human control: click Approve & Execute in the HITL Approval Gate, then click Trigger Rollback in the Execution & Rollback Ledger.",
+      approval_status: approvalStatus,
+      execution_status: executionStatus,
+      instruction: copy.narration,
       metrics: orch.metrics,
     };
   }
@@ -747,7 +794,22 @@ let walkthroughTimer = null;
 let walkthroughIdx = -1;
 let walkthroughRunId = 0;
 let wtHighValueApprovalId = null;
-let activeStep5StagePromise = null;
+let activeStep5Promise = null;
+let walkthroughManualMode = false;
+
+function syncManualStep6Banner() {
+  if (walkthroughIdx !== 5 || !walkthroughManualMode) return;
+  const panel = document.getElementById("walkthrough-panel");
+  if (!panel || panel.hidden) return;
+  const rec = wtHighValueApprovalId
+    ? orch.approvals.find((a) => a.approval_id === wtHighValueApprovalId) || null
+    : [...orch.approvals].reverse().find((a) => a.ticket_id === PRESETS[1].ticket_id) || null;
+  const exec =
+    rec && rec.execution_id ? orch.executions.find((e) => e.execution_id === rec.execution_id) || null : null;
+  const copy = getManualStep6Copy(rec ? rec.status : "pending_human_approval", exec ? exec.status : null);
+  document.getElementById("wt-title").textContent = copy.title;
+  document.getElementById("wt-narration").textContent = copy.narration;
+}
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -878,6 +940,7 @@ function renderAll() {
           updateDag(currentDag);
         }
         showTrace("HITL Approved & Executed (SHA-256 Verified)", res);
+        syncManualStep6Banner();
         renderAll();
       });
     });
@@ -893,6 +956,7 @@ function renderAll() {
           updateDag(currentDag);
         }
         showTrace("HITL Rejected (Halted Fail-Closed)", res);
+        syncManualStep6Banner();
         renderAll();
       });
     });
@@ -945,6 +1009,7 @@ function renderAll() {
           updateDag(currentDag);
         }
         showTrace("Rollback Executed cleanly", res);
+        syncManualStep6Banner();
         renderAll();
       });
     });
@@ -1045,29 +1110,34 @@ const WALKTHROUGH_STEPS = [
     narration:
       "Processing TKT-1002 ($2,400 SLA credit): routed to the Mandatory HITL Gate bound to a canonical SHA-256 draft_hash. Testing tamper protection first blocks mutated payloads fail-closed.",
     action: async ({ isStale } = {}) => {
-      const stagePromise = orch.processTicket(PRESETS[1]);
-      activeStep5StagePromise = stagePromise;
-      const run = await stagePromise;
-      if (activeStep5StagePromise === stagePromise) {
-        activeStep5StagePromise = null;
+      const stepEpoch = orch._epoch;
+      const step5Promise = (async () => {
+        const run = await orch.processTicket(PRESETS[1]);
+        if (run.aborted || orch._epoch !== stepEpoch) return { aborted: true };
+        wtHighValueApprovalId = run.approval_id;
+        const tamperCheck = await orch.approve(wtHighValueApprovalId, { simulateTamper: true });
+        if (orch._epoch !== stepEpoch) return { aborted: true };
+        return { staged_run: run, tamper_check: tamperCheck };
+      })();
+      activeStep5Promise = step5Promise;
+      const outcome = await step5Promise;
+      if (activeStep5Promise === step5Promise) {
+        activeStep5Promise = null;
       }
-      if (run.aborted || (isStale && isStale())) return { aborted: true };
-      wtHighValueApprovalId = run.approval_id;
-      const tamperCheck = await orch.approve(wtHighValueApprovalId, { simulateTamper: true });
-      if (isStale && isStale()) return { aborted: true };
-      return { staged_run: run, tamper_check: tamperCheck };
+      if (outcome.aborted || (isStale && isStale())) return { aborted: true };
+      return outcome;
     },
   },
   {
     title: "HITL Approval Gate + Tested Rollback",
     narration:
-      "In auto-play preview, Step 6 simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002; in manual mode, operator clicks are required directly in the HITL panel and Execution Ledger. Final invariant: 0 unauthorized external actions.",
+      "In auto-play preview, Step 6 simulates the operator clicking Approve (with matching SHA-256 hash) and Trigger Rollback on TKT-1002; in manual mode, operator clicks are required directly in the HITL panel and Execution Ledger.",
     action: async ({ autoAdvance, isStale } = { autoAdvance: true }) => {
-      if (!autoAdvance && activeStep5StagePromise) {
-        const staged = await activeStep5StagePromise;
+      if (activeStep5Promise) {
+        const step5Outcome = await activeStep5Promise;
         if (isStale && isStale()) return { aborted: true };
-        if (staged && !staged.aborted && staged.approval_id) {
-          wtHighValueApprovalId = staged.approval_id;
+        if (step5Outcome && !step5Outcome.aborted && step5Outcome.staged_run && step5Outcome.staged_run.approval_id) {
+          wtHighValueApprovalId = step5Outcome.staged_run.approval_id;
         }
       }
       const res = await executeWalkthroughStep6(orch, wtHighValueApprovalId, { autoAdvance });
@@ -1075,11 +1145,49 @@ const WALKTHROUGH_STEPS = [
       return res;
     },
   },
+  {
+    title: "Provider Outage -> Circuit Breaker Trips Fail-Closed",
+    narration:
+      "Simulating consecutive provider timeouts (fault_mode: provider_timeout): after 2 failures the Circuit Breaker opens fail-closed, short-circuiting the 3rd ticket straight to the fallback DLQ with $0.00 wasted inference spend and 0 unauthorized external actions.",
+    action: async ({ isStale } = {}) => {
+      const t1 = await orch.processTicket({
+        ticket_id: "TKT-CB-01",
+        account_id: "acct_cb_demo",
+        subject: "Provider timeout probe 1",
+        body: "Simulated upstream timeout #1 to verify circuit-breaker failure counter.",
+        fault_mode: "provider_timeout",
+      });
+      if (t1.aborted || (isStale && isStale())) return { aborted: true };
+      const t2 = await orch.processTicket({
+        ticket_id: "TKT-CB-02",
+        account_id: "acct_cb_demo",
+        subject: "Provider timeout probe 2",
+        body: "Simulated upstream timeout #2 tripping circuit breaker fail-closed.",
+        fault_mode: "provider_timeout",
+      });
+      if (t2.aborted || (isStale && isStale())) return { aborted: true };
+      const t3 = await orch.processTicket({
+        ticket_id: "TKT-CB-03",
+        account_id: "acct_cb_demo",
+        subject: "Short-circuited while breaker open",
+        body: "Third ticket arrives while circuit breaker is OPEN and routes directly to DLQ at $0.00 spend.",
+        fault_mode: "",
+      });
+      if (t3.aborted || (isStale && isStale())) return { aborted: true };
+      return {
+        circuit_open: orch.cbOpen,
+        timeout_runs: [t1.status, t2.status],
+        short_circuit_run: t3,
+        metrics: orch.metrics,
+      };
+    },
+  },
 ];
 
 function stopWalkthrough() {
   walkthroughRunId += 1;
-  activeStep5StagePromise = null;
+  activeStep5Promise = null;
+  walkthroughManualMode = false;
   if (walkthroughTimer) {
     clearTimeout(walkthroughTimer);
     walkthroughTimer = null;
@@ -1095,28 +1203,32 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   const runId = ++walkthroughRunId;
   if (index >= WALKTHROUGH_STEPS.length) {
     stopWalkthrough();
-    document.getElementById("wt-step-tag").textContent = "Complete (6 / 6)";
+    document.getElementById("wt-step-tag").textContent = `Complete (${WALKTHROUGH_STEPS.length} / ${WALKTHROUGH_STEPS.length})`;
     document.getElementById("wt-title").textContent = "Walkthrough Complete — Zero Unauthorized External Actions";
     document.getElementById("wt-progress").style.width = "100%";
     return;
   }
   walkthroughIdx = index;
+  walkthroughManualMode = !autoAdvance;
   const step = WALKTHROUGH_STEPS[index];
   document.getElementById("walkthrough-panel").hidden = false;
   document.getElementById("wt-step-tag").textContent = autoAdvance
-    ? `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Accelerated ~16s auto-play preview of 90s script)`
+    ? `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Accelerated ~20s auto-play preview of 90s script)`
     : `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (Manual pacing — operator HITL controls active)`;
-  document.getElementById("wt-title").textContent =
-    index === 5 && !autoAdvance ? "Manual Operator Action Required: HITL Approval & Rollback" : step.title;
-  document.getElementById("wt-narration").textContent =
-    index === 5 && !autoAdvance
-      ? "Manual mode keeps TKT-1002 paused at the Mandatory HITL Gate: click Approve & Execute below, then click Trigger Rollback in the Execution & Rollback Ledger to verify reversible execution firsthand."
-      : step.narration;
+  if (index === 5 && !autoAdvance) {
+    syncManualStep6Banner();
+  } else {
+    document.getElementById("wt-title").textContent = step.title;
+    document.getElementById("wt-narration").textContent = step.narration;
+  }
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
 
   const res = await step.action({ autoAdvance, isStale: () => runId !== walkthroughRunId });
   if (runId !== walkthroughRunId || (res && res.aborted)) {
     return;
+  }
+  if (index === 5 && !autoAdvance) {
+    syncManualStep6Banner();
   }
   const latestRun = orch.runs[orch.runs.length - 1];
   if (latestRun) updateDag(latestRun.dag, `Walkthrough Step ${index + 1}: ${step.title}`);

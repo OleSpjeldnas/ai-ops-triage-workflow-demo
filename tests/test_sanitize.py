@@ -11,6 +11,8 @@ import unittest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
+_JS_WS = r" \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
 FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("email_address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.ASCII)),
     ("mail_link", re.compile("mail" + "to:", re.IGNORECASE | re.ASCII)),
@@ -18,11 +20,10 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "phone_number",
         re.compile(
-            r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])"
-            r"|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])"
-            r"|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])"
-            r"|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))",
-            re.ASCII,
+            rf"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[{_JS_WS}().-]*[0-9]){{6,14}}(?![A-Za-z0-9])"
+            rf"|(?<![A-Za-z0-9])(?:1[{_JS_WS}.-]?)?\([0-9]{{3}}\)[{_JS_WS}.-]?[0-9]{{3}}[{_JS_WS}.-]?[0-9]{{4}}(?![A-Za-z0-9])"
+            rf"|(?<![A-Za-z0-9])(?:1[{_JS_WS}.-])?[0-9]{{3}}[{_JS_WS}.-][0-9]{{3}}[{_JS_WS}.-][0-9]{{4}}(?![A-Za-z0-9])"
+            r"|(?<![A-Za-z0-9])1?[2-9][0-9]{2}[2-9][0-9]{6}(?![A-Za-z0-9]))"
         ),
     ),
     (
@@ -71,6 +72,24 @@ class TestSanitizationHygiene(unittest.TestCase):
                 "Controlled-Environment Demonstration",
                 text,
                 f"Missing Controlled-Environment Demonstration label in {rel}",
+            )
+
+
+    def test_phone_scanner_catches_unicode_whitespace_separators(self) -> None:
+        phone_pattern = dict(FORBIDDEN_RULES)["phone_number"]
+        area = "202"
+        exch = "555"
+        line = "0147"
+        samples = [
+            f"Call {area}\u00a0{exch}\u00a0{line}",
+            f"Call {chr(43)}47\u202f{'9876'}\u202f{'5432'}",
+            f"Call ({area})\u3000{exch}\u3000{line}",
+            f"Call {area}{exch}{line}",
+        ]
+        for sample in samples:
+            self.assertTrue(
+                phone_pattern.search(sample),
+                f"Sanitizer failed to catch synthetic phone pattern: {sample!r}",
             )
 
 

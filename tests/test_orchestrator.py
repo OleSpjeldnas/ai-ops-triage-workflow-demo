@@ -12,7 +12,7 @@ import subprocess
 import threading
 import unittest
 
-from src.adapters import ExecutionGateway
+from src.adapters import DeterministicMockAdapter, ExecutionGateway
 from src.guardrails import (
     _REDACTION_RULES,
     compute_draft_hash,
@@ -553,6 +553,9 @@ const compactIntl = process.argv[3];
             ("paren_with_space", f"Callback ({area}) {exch}-{line} immediately."),
             ("intl_cjk_tail", f"Callback {chr(43)}47{'9876'}{'5432'}\u4f60\u597d for SAML setup."),
             ("intl_00_spaced", f"Callback {'00'}44 20 {'7946'} {'0958'} for SAML setup."),
+            ("nbsp_us", f"Callback {area}\u00a0{exch}\u00a0{line} immediately."),
+            ("narrow_nbsp_intl", f"Callback {chr(43)}47\u202f{'9876'}\u202f{'5432'} immediately."),
+            ("ideographic_space_us", f"Callback ({area})\u3000{exch}\u3000{line} immediately."),
         ]
 
         py_phone_checks = []
@@ -561,6 +564,42 @@ const compactIntl = process.argv[3];
             self.assertIn("[REDACTED_PHONE]", scrubbed, f"Python missed {label}: {sample}")
             self.assertEqual([r["kind"] for r in redactions], ["phone"], f"Unexpected redactions for {label}")
             py_phone_checks.append({"label": label, "scrubbed": scrubbed, "count": len(redactions)})
+
+        # Verify NBSP/narrow-NBSP/ideographic-space synthetic numbers never reach the Python model adapter
+        seen_by_adapter: list[str] = []
+
+        class CapturingAdapter(DeterministicMockAdapter):
+            def classify_and_draft(
+                self,
+                *,
+                ticket_id: str,
+                account_id: str,
+                subject: str,
+                scrubbed_body: str,
+                attempt: int = 1,
+                fault_mode: str | None = None,
+            ):
+                seen_by_adapter.append(scrubbed_body)
+                return super().classify_and_draft(
+                    ticket_id=ticket_id,
+                    account_id=account_id,
+                    subject=subject,
+                    scrubbed_body=scrubbed_body,
+                    attempt=attempt,
+                    fault_mode=fault_mode,
+                )
+
+        cap_orch = TriageWorkflowOrchestrator(adapter=CapturingAdapter())
+        cap_orch.process_ticket(
+            ticket_id="TKT-WS-PHONE",
+            account_id="acct_ws_01",
+            subject="SAML SSO unicode whitespace check",
+            body=f"Reach us at {area}\u00a0{exch}\u202f{line} or {chr(43)}47\u3000{'9876'}\u00a0{'5432'}.",
+        )
+        self.assertEqual(len(seen_by_adapter), 1)
+        self.assertNotIn(line, seen_by_adapter[0])
+        self.assertNotIn("9876", seen_by_adapter[0])
+        self.assertEqual(seen_by_adapter[0].count("[REDACTED_PHONE]"), 2)
 
         # Verify Python orchestrator run statuses stay synchronized across approve, rollback, and reject
         py_orch = TriageWorkflowOrchestrator()
@@ -683,13 +722,15 @@ const mockDocument = {
 };
 
 let releaseDigest = null;
-let holdNextDigest = false;
+let holdDigestOnCall = 0;
+let digestCalls = 0;
 const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
 const wrappedCrypto = {
   subtle: {
     async digest(alg, data) {
-      if (holdNextDigest) {
-        holdNextDigest = false;
+      digestCalls += 1;
+      if (holdDigestOnCall > 0 && digestCalls === holdDigestOnCall) {
+        holdDigestOnCall = 0;
         await new Promise((resolve) => {
           releaseDigest = resolve;
         });
@@ -761,18 +802,18 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     await waitUntil(() => timers.size > 0, `step ${s} timer`);
   }
 
-  // Trigger autoplay step 5 with digest held so step 5 is deterministically in-flight
-  holdNextDigest = true;
+  // Trigger autoplay step 5 with FIRST digest held so step 5 staging is deterministically in-flight
+  holdDigestOnCall = digestCalls + 1;
   const [step5Tid, step5Fn] = [...timers.entries()][0];
   timers.delete(step5Tid);
   step5Fn();
-  await waitUntil(() => typeof releaseDigest === "function", "step 5 digest pause");
+  await waitUntil(() => typeof releaseDigest === "function", "step 5 first digest pause");
 
-  // Click Next Step WHILE step 5 is still in-flight!
+  // Click Next Step WHILE step 5's first digest is in-flight!
   await getOrCreate("btn-step-next").click();
   await new Promise((resolve) => setImmediate(resolve));
 
-  // Now release the held digest so both step 5 (invalidated) and manual step 6 settle
+  // Release the held first digest -> step 5 finishes staging + tamper check, then manual step 6 settles
   releaseDigest();
   releaseDigest = null;
   await waitUntil(
@@ -796,6 +837,7 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     strayTimersCount,
     hitlText: getOrCreate("m-hitl").textContent,
     hitlSub: getOrCreate("m-hitl-sub").textContent,
+    tamperText: getOrCreate("m-tamper").textContent,
     execListHtml: getOrCreate("exec-list").innerHTML,
     execListText: getOrCreate("exec-list").textContent,
     approveButtons: (getOrCreate("hitl-list")._buttons["data-approve"] || []).length,
@@ -831,6 +873,7 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     dagCaption: getOrCreate("dag-caption").textContent,
     runsHtml: getOrCreate("runs-list").innerHTML,
     execHtml: getOrCreate("exec-list").innerHTML,
+    wtNarration: getOrCreate("wt-narration").textContent,
   };
 
   // 4. Reject the remaining pending approval (TKT-1005) -> verify DAG + audit row show rejected
@@ -847,12 +890,94 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
     runsHtml: getOrCreate("runs-list").innerHTML,
   };
 
+  // 5. Advance to Walkthrough Step 7 -> verify Circuit Breaker trips OPEN (FAIL-SAFE DLQ)
+  await getOrCreate("btn-step-next").click();
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("Walkthrough Step 7:"),
+    "walkthrough step 7 circuit breaker trace",
+  );
+  const afterStep7 = {
+    cbBadge: getOrCreate("cb-badge").textContent,
+    dlqCount: getOrCreate("dlq-count").textContent,
+    stepTag: getOrCreate("wt-step-tag").textContent,
+  };
+
+  // 6. Reset and test advancing during Step 5's SECOND digest (tamper check in-flight) -> immediate Reject MUST NOT be dropped
+  await getOrCreate("btn-reset").click();
+  await getOrCreate("btn-walkthrough").click();
+  await waitUntil(() => timers.size > 0, "run2 step 1 timer");
+  for (let s = 2; s <= 4; s += 1) {
+    const [tid, fn] = [...timers.entries()][0];
+    timers.delete(tid);
+    fn();
+    await waitUntil(() => timers.size > 0, `run2 step ${s} timer`);
+  }
+  // Hold the SECOND digest of Step 5 (tamper verification)
+  holdDigestOnCall = digestCalls + 2;
+  const [s5Tid2, s5Fn2] = [...timers.entries()][0];
+  timers.delete(s5Tid2);
+  s5Fn2();
+  await waitUntil(() => typeof releaseDigest === "function", "step 5 second digest pause");
+
+  // Click Next Step WHILE tamper check is in flight
+  await getOrCreate("btn-step-next").click();
+  releaseDigest();
+  releaseDigest = null;
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("Walkthrough Step 6:"),
+    "run2 manual step 6 trace",
+  );
+  // Immediately click Reject on TKT-1002 (apr_0002) -> must NEVER be dropped
+  const rejectTkt1002 = (getOrCreate("hitl-list")._buttons["data-reject"] || []).find(
+    (b) => b.getAttribute("data-reject") === "apr_0002",
+  ) || (getOrCreate("hitl-list")._buttons["data-reject"] || [])[0];
+  await rejectTkt1002.click();
+  await waitUntil(
+    () => getOrCreate("m-hitl").textContent === "0 / 1",
+    "immediate reject during/after second digest",
+  );
+  const afterSecondDigestReject = {
+    hitlText: getOrCreate("m-hitl").textContent,
+    tamperText: getOrCreate("m-tamper").textContent,
+    wtTitle: getOrCreate("wt-title").textContent,
+    wtNarration: getOrCreate("wt-narration").textContent,
+  };
+
+  // 7. Reset, complete Step 5, manually Reject TKT-1002 BEFORE clicking Next Step -> Step 6 narration must reflect rejection
+  await getOrCreate("btn-reset").click();
+  await getOrCreate("btn-walkthrough").click();
+  await waitUntil(() => timers.size > 0, "run3 step 1 timer");
+  for (let s = 2; s <= 5; s += 1) {
+    const [tid, fn] = [...timers.entries()][0];
+    timers.delete(tid);
+    fn();
+    await waitUntil(() => timers.size > 0, `run3 step ${s} timer`);
+  }
+  const preRejectBtn = (getOrCreate("hitl-list")._buttons["data-reject"] || []).find(
+    (b) => b.getAttribute("data-reject") === "apr_0002",
+  );
+  await preRejectBtn.click();
+  await waitUntil(() => getOrCreate("m-hitl").textContent === "0 / 1", "pre-step6 reject");
+  await getOrCreate("btn-step-next").click();
+  await waitUntil(
+    () => getOrCreate("last-trace-title").textContent.includes("Walkthrough Step 6:"),
+    "run3 manual step 6 trace after pre-rejection",
+  );
+  const afterPreRejectedStep6 = {
+    wtTitle: getOrCreate("wt-title").textContent,
+    wtNarration: getOrCreate("wt-narration").textContent,
+    hitlText: getOrCreate("m-hitl").textContent,
+  };
+
   process.stdout.write(JSON.stringify({
     jsPhoneChecks,
     afterManualStep6,
     afterApprove,
     afterRollback,
     afterReject,
+    afterStep7,
+    afterSecondDigestReject,
+    afterPreRejectedStep6,
   }));
 })().catch((err) => {
   console.error(err);
@@ -868,9 +993,10 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
         out = json.loads(proc.stdout)
         self.assertEqual(out["jsPhoneChecks"], py_phone_checks)
 
-        # Finding 3 assertions: manual pacing during in-flight Step 5 never auto-approves or rolls back
+        # Finding 3 assertions: manual pacing during in-flight Step 5 never auto-approves, never skips tamper check, and never drops Reject
         self.assertEqual(out["afterManualStep6"]["strayTimersCount"], 0)
         self.assertEqual(out["afterManualStep6"]["hitlText"], "0 / 0")
+        self.assertEqual(out["afterManualStep6"]["tamperText"], "1 tamper attempts blocked")
         self.assertIn("0 rollbacks", out["afterManualStep6"]["hitlSub"])
         self.assertIn("2 pending", out["afterManualStep6"]["hitlSub"])
         self.assertEqual(out["afterManualStep6"]["approveButtons"], 2)
@@ -885,10 +1011,28 @@ async function waitUntil(pred, label, timeoutMs = 3000) {
         self.assertIn("rolled_back", out["afterRollback"]["dagCaption"])
         self.assertIn(">rolled_back<", out["afterRollback"]["runsHtml"])
         self.assertIn(">rolled_back<", out["afterRollback"]["execHtml"])
+        self.assertIn("cleanly compensated", out["afterRollback"]["wtNarration"])
 
         self.assertEqual(out["afterReject"]["dag5"], "rejected by human")
         self.assertEqual(out["afterReject"]["dag6"], "halted")
         self.assertIn(">rejected_by_human<", out["afterReject"]["runsHtml"])
+
+        # Step 7 circuit-breaker walkthrough assertion
+        self.assertEqual(out["afterStep7"]["cbBadge"], "OPEN (FAIL-SAFE DLQ)")
+        self.assertIn("7 / 7", out["afterStep7"]["stepTag"])
+        self.assertGreaterEqual(int(out["afterStep7"]["dlqCount"]), 4)
+
+        # Advancing during Step 5's second digest never drops Reject and updates narration
+        self.assertEqual(out["afterSecondDigestReject"]["hitlText"], "0 / 1")
+        self.assertEqual(out["afterSecondDigestReject"]["tamperText"], "1 tamper attempts blocked")
+        self.assertIn("Rejected", out["afterSecondDigestReject"]["wtTitle"])
+        self.assertIn("already rejected TKT-1002", out["afterSecondDigestReject"]["wtNarration"])
+
+        # Advancing to Step 6 after already rejecting TKT-1002 reflects rejection accurately
+        self.assertEqual(out["afterPreRejectedStep6"]["hitlText"], "0 / 1")
+        self.assertIn("Rejected", out["afterPreRejectedStep6"]["wtTitle"])
+        self.assertIn("already rejected TKT-1002", out["afterPreRejectedStep6"]["wtNarration"])
+        self.assertNotIn("click Approve", out["afterPreRejectedStep6"]["wtNarration"])
 
 
 if __name__ == "__main__":

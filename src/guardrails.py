@@ -12,18 +12,26 @@ import math
 import re
 from typing import Any
 
-# Regex rules compiled once for deterministic pre-model redaction (ASCII word boundaries match JS parity).
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", re.ASCII)
+# Exact ECMAScript \s character class so Python and browser JS redaction have 100% Unicode whitespace parity.
+_JS_WS = r" \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+# Regex rules compiled once for deterministic pre-model redaction (ASCII word boundaries + ECMAScript whitespace).
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_])")
 _PHONE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))",
-    re.ASCII,
+    rf"(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[{_JS_WS}().-]*[0-9]){{6,14}}(?![A-Za-z0-9])"
+    rf"|(?<![A-Za-z0-9])(?:1[{_JS_WS}.-]?)?\([0-9]{{3}}\)[{_JS_WS}.-]?[0-9]{{3}}[{_JS_WS}.-]?[0-9]{{4}}(?![A-Za-z0-9])"
+    rf"|(?<![A-Za-z0-9])(?:1[{_JS_WS}.-])?[0-9]{{3}}[{_JS_WS}.-][0-9]{{3}}[{_JS_WS}.-][0-9]{{4}}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])1?[2-9][0-9]{2}[2-9][0-9]{6}(?![A-Za-z0-9]))"
 )
-_API_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}\b", re.ASCII)
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}\b", re.IGNORECASE | re.ASCII)
-_TAX_ID_RE = re.compile(r"\b(?:SSN|TAX)[-\s]?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE | re.ASCII)
+_API_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])(?:sk|pk|ghp|ak)_(?:live|test|demo)_[A-Za-z0-9]{10,}(?![A-Za-z0-9_])")
+_BEARER_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])Bearer[{_JS_WS}]+[A-Za-z0-9._-]{{10,}}(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_TAX_ID_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:SSN|TAX)[-{_JS_WS}]?[0-9]{{3}}-[0-9]{{2}}-[0-9]{{4}}(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 
 _REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("api_key", _API_KEY_RE, "[REDACTED_API_KEY]"),
